@@ -142,7 +142,7 @@ git --version
    login can change the schema. The runtime login is limited to application data
    operations. Percent-encode special characters in URL passwords. `OWNER_EMAIL` and
    `OWNER_PASSWORD` are backend-only seed inputs. Use a valid email and a
-   password of 15–1024 characters without line breaks. Use single quotes for
+   password of 9–1024 characters without line breaks. Use single quotes for
    passwords containing spaces, dollar signs, or comment markers. The seed reads
    owner values literally, including expressions such as `${example}`.
 
@@ -153,45 +153,28 @@ git --version
    the existing administrator. Preserve the existing volume and replace the
    Phase 1 administrator URL in `DATABASE_URL` with the `yellow_runtime` URL.
 
-3. Start PostgreSQL, confirm it is healthy, and provision the two logins in
-   the existing database. Run from the repository root.
-
-   ```bash
-   rtk docker compose up -d db
-   rtk docker compose ps
-   rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/scripts/provision_roles.sql
-   rtk docker compose exec db sh -c 'exec psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-   ```
-
-   At the PostgreSQL prompt, set the two login passwords to the values in the
-   corresponding URLs. The commands prompt for passwords without echoing them.
-
-   ```text
-   \password yellow_migration
-   \password yellow_runtime
-   \q
-   ```
-
-4. From the repository root, install Python dependencies and activate the
-   repository-local virtual environment. Then apply migrations and seed the owner
-   from `backend/`.
+3. From the repository root, create the Python environment and install backend
+   dependencies.
 
    ```bash
    rtk proxy python3.12 -m venv .venv
-   source .venv/bin/activate
-   rtk proxy python -m pip install -e './backend[dev]'
-   cd backend
-   rtk proxy alembic upgrade head
-   rtk proxy alembic current
-   rtk proxy python -m app.services.owner_seed
+   rtk proxy .venv/bin/python -m pip install -e './backend[dev]'
    ```
 
-   The seed inserts the normalized email and Argon2id hash in one transaction
-   with its audit record. Running it again with matching credentials reports
-   that the account already exists. Differing credentials exit with an error
-   and preserve the existing account. After seeding, you can remove the
-   `OWNER_*` entries from `.env` and keep the sign-in password in your password
-   manager. Keep `.env` out of Git and frontend configuration.
+4. Start and initialize the local database from the repository root.
+
+   ```bash
+   rtk proxy .venv/bin/python backend/scripts/start_database.py
+   ```
+
+   Startup waits for PostgreSQL, provisions the two application roles, applies
+   migrations, and seeds the owner from `.env`. It sets database role passwords
+   during first setup and uses the existing passwords on later starts. The
+   seeder stores the normalized email and Argon2id hash with its audit record.
+   Matching owner credentials work on repeated starts. A conflict reports that
+   the owner already exists with different credentials and preserves that
+   account. After seeding, both `OWNER_*` values can be removed from `.env`.
+   Keep your sign-in password in your password manager.
 
 5. From `frontend/`, select Node 22.23.1 and install the locked dependencies.
 
@@ -201,7 +184,7 @@ git --version
 
 ## Running the application
 
-With PostgreSQL running and migrations applied, start these processes in
+After the database startup command succeeds, start these processes in
 separate terminals. Activate the repository-root virtual environment with
 `source ../.venv/bin/activate` from `backend/` before the Python commands.
 
@@ -397,8 +380,7 @@ and worker pointed at their current database until restore verification is done.
    )
    ```
 
-2. Create and provision a separate database. For a new cluster, also set the
-   two role passwords using the initial setup procedure. Drop the empty default
+2. Create and provision a separate database. Drop the empty default
    `public` schema from the new target so the archive can recreate it. The local
    administrator restores the archived ownership, grants, and row policies. Set
    `archive` to the successful backup path you selected.
@@ -411,6 +393,11 @@ and worker pointed at their current database until restore verification is done.
      rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d binance_trading_restore -c "DROP SCHEMA public"' &&
      rtk proxy docker compose exec -T db sh -c 'exec pg_restore -U "$POSTGRES_USER" -d binance_trading_restore --single-transaction --exit-on-error' < "$archive"
    ```
+
+   In a fresh cluster, open an administrator `psql` session after provisioning
+   the roles. Run `\password yellow_migration` and `\password yellow_runtime`
+   with the passwords for the restored database's connection URLs before
+   connecting either role.
 
 3. Before connecting any API or worker to the restored database, revoke every
    restored session and record that action. The same transaction works on the
@@ -478,7 +465,7 @@ From `frontend/` on Node 22.23.1, run `rtk pnpm test`, `rtk pnpm lint`, and
 
 | Workflow | Expected behavior and verification |
 |---|---|
-| Owner seed after migrations | One usable owner account across repeats and concurrent seeds. `backend/tests/test_phase_two.py` exercises seeded login and safe failures. |
+| Local database startup and owner seed | Verify first startup and a repeat on disposable PostgreSQL using `backend/scripts/start_database.py`. Sign in with the seeded owner and confirm that conflicting credentials preserve the account. `backend/tests/test_phase_two.py` covers the seed, login, and access boundaries. |
 | Sign-in and protected routes | A signed-out visit to `/reports` opens sign-in. Verify login, refresh, bad credentials, throttling, unavailable service, and expiry in `frontend/src/test/App.test.tsx` and the backend integration suite. Use local Chrome on `http://localhost:5173` to verify the same-origin proxy and Secure cookie. |
 | Sign-out | The header action clears the browser cookie. A replay of the old session returns 401. Verify in the frontend and backend suites and in local Chrome. |
 | Database boundaries and recovery | Validate both migration paths, runtime audit permissions, scoped reads and writes, and pooled connection reset. Run the [backup and restore drill](#backup-and-restore-drill) with synthetic records. |
