@@ -15,13 +15,14 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     database_url: SecretStr | None = None
     app_name: str = "Personal Binance Trading"
     app_env: Literal["development", "testing", "production"] = "development"
     app_debug: bool = False
-    app_host: str = "0.0.0.0"
+    app_host: str = "127.0.0.1"
     app_port: int = Field(default=8000, ge=1, le=65535)
 
 
@@ -31,3 +32,9 @@ def get_settings() -> Settings:
 
 
 settings = get_settings()
+
+
+class MigrationSettings(BaseSettings):
+    model_config = Settings.model_config
+
+    migration_database_url: SecretStr | None = None
