@@ -523,7 +523,10 @@ async def test_runtime_permissions_audit_and_environment_policies(databases):
         await connection.execute(
             text(
                 "TRUNCATE orders, fills, risk_events, watchlist, market_instruments, "
-                "signals, trade_plans, positions RESTART IDENTITY"
+                "signals, trade_plans, positions, market_candles, "
+                "market_candle_progress, market_observations, "
+                "market_pair_status, market_universes, market_worker_status "
+                "RESTART IDENTITY"
             )
         )
         instrument = await connection.scalar(

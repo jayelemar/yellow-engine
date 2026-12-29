@@ -1,0 +1,200 @@
+import asyncio
+from datetime import UTC, date, datetime, timedelta
+from typing import NoReturn
+
+import structlog
+from app.core.market_constants import MarketSettings
+from app.services.binance_market import BinanceMarketClient, MarketDataError
+from app.services.market_ingestion import LivePair, MarketFeed
+from app.services.market_rules import Instrument
+from app.services.market_selection import discover_universe
+from app.services.market_store import (
+    PAIR_STALE_AFTER,
+    MarketWriter,
+    PublishedPair,
+    market_writer,
+)
+from asyncpg import PostgresError
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class MarketWorker:
+    def __init__(
+        self, client: BinanceMarketClient, settings: MarketSettings, clock=utc_now
+    ):
+        self.client = client
+        self.settings = settings
+        self.clock = clock
+        self.lineup_day: date | None = None
+        self.lineup: list[PublishedPair] = []
+        self.lineup_changed = asyncio.Event()
+        self.feed: MarketFeed | None = None
+        self.last_connected = False
+
+    async def run(self, engine: AsyncEngine) -> NoReturn:
+        logger = structlog.get_logger(__name__)
+        while True:
+            try:
+                async with market_writer(engine) as storage:
+                    if storage is not None:
+                        await self.run_writer(storage)
+            except* (SQLAlchemyError, PostgresError, OSError, ValueError):
+                logger.warning("market_worker_retry")
+            await asyncio.sleep(5)
+
+    async def run_writer(self, storage: MarketWriter) -> None:
+        self.lineup_day, self.lineup = await storage.latest_universe()
+        self.feed = None
+        self.last_connected = self.lineup_day is not None
+        await storage.save_status("starting", self.clock(), [], [])
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(self.refresh(storage))
+                tasks.create_task(self.ingest(storage))
+                tasks.create_task(self.persist_status(storage))
+        finally:
+            try:
+                await storage.save_status("reconnecting", self.clock(), [], [])
+            except (SQLAlchemyError, PostgresError, OSError):
+                structlog.get_logger(__name__).warning(
+                    "market_worker_stop_status_unavailable"
+                )
+
+    async def refresh(self, storage: MarketWriter) -> NoReturn:
+        logger = structlog.get_logger(__name__)
+        delay = 5
+        while True:
+            now = self.clock()
+            if self.lineup_day is not None and self.lineup_day >= now.date():
+                await asyncio.sleep(5)
+                continue
+            try:
+                pairs, evidence = await discover_universe(
+                    self.client,
+                    storage,
+                    now,
+                    self.settings,
+                )
+                if self.clock().date() == now.date():
+                    if await storage.publish(now.date(), pairs, evidence):
+                        self.lineup_day, self.lineup = now.date(), pairs
+                        logger.info("market_universe_published", pairs=len(pairs))
+                    else:
+                        self.lineup_day, self.lineup = await storage.latest_universe()
+                    self.feed = None
+                    self.lineup_changed.set()
+                    delay = 5
+            except* (MarketDataError, ArithmeticError, KeyError, TypeError, ValueError):
+                logger.warning("market_universe_retry", retry_seconds=delay)
+            if self.lineup_day != now.date():
+                await asyncio.sleep(delay)
+                delay = min(120, delay * 2)
+
+    async def ingest(self, storage: MarketWriter) -> NoReturn:
+        logger = structlog.get_logger(__name__)
+        delay = 1
+        while True:
+            self.lineup_changed.clear()
+            if self.lineup_day is None:
+                await self.lineup_changed.wait()
+                continue
+            catalog = [
+                Instrument(pair.symbol, pair.base_asset, "USDT", True)
+                for pair in self.lineup
+            ]
+            ids = await storage.instruments(catalog)
+            checkpoints = await storage.pair_checkpoints()
+            candle_checkpoints = await storage.candle_checkpoints()
+            if self.lineup_changed.is_set():
+                continue
+            live_pairs = {
+                row.symbol: LivePair(
+                    ids[row.symbol],
+                    row,
+                    checkpoints.get(ids[row.symbol]),
+                    closed_through=candle_checkpoints.get(ids[row.symbol], {}),
+                )
+                for row in catalog
+            }
+            feed = MarketFeed(
+                self.client, storage, self.settings, self.clock, live_pairs
+            )
+            self.feed = feed
+            started = self.clock()
+            try:
+                await self.follow_feed(feed)
+            except* (MarketDataError, ArithmeticError, KeyError, TypeError, ValueError):
+                logger.warning("market_stream_retry", retry_seconds=delay)
+            self.feed = None
+            self.last_connected = True
+            if self.lineup_changed.is_set():
+                delay = 1
+                continue
+            if self.clock() - started >= timedelta(minutes=1):
+                delay = 1
+            try:
+                await asyncio.wait_for(self.lineup_changed.wait(), timeout=delay)
+            except TimeoutError:
+                delay = min(60, delay * 2)
+
+    async def follow_feed(self, feed: MarketFeed) -> None:
+        streaming = asyncio.create_task(feed.run())
+        changed = asyncio.create_task(self.lineup_changed.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (streaming, changed), return_when=asyncio.FIRST_COMPLETED
+            )
+            if streaming in done:
+                streaming.result()
+        finally:
+            for task in (streaming, changed):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(streaming, changed, return_exceptions=True)
+
+    async def persist_status(self, storage: MarketWriter) -> NoReturn:
+        while True:
+            now = self.clock()
+            feed = self.feed
+            connection = "reconnecting" if self.last_connected else "starting"
+            pairs = []
+            observations = []
+            sampled = []
+            trades = {}
+            if feed is not None and feed.connected:
+                connection = "connected"
+                minute = now.replace(second=0, microsecond=0)
+                for pair in feed.pairs.values():
+                    reason, observed = pair.availability(now, self.settings)
+                    pairs.append(
+                        {
+                            "instrument_id": pair.instrument_id,
+                            "utc_date": self.lineup_day,
+                            "observed_at": observed,
+                            "last_trade_id": pair.checkpoint,
+                            "reason": reason,
+                        }
+                    )
+                    if pair.dirty_trades:
+                        trades[pair.instrument_id] = pair.dirty_trades.copy()
+                    if (
+                        observed is not None
+                        and now - observed < PAIR_STALE_AFTER
+                        and pair.last_observation != minute
+                    ):
+                        observations.append(pair.observation(minute, self.settings))
+                        sampled.append(pair)
+            await storage.save_status(connection, now, pairs, observations, trades)
+            if feed is not None:
+                for pair in feed.pairs.values():
+                    for bucket, trade in trades.get(pair.instrument_id, {}).items():
+                        if pair.dirty_trades.get(bucket) == trade:
+                            pair.dirty_trades.pop(bucket)
+            for pair in sampled:
+                pair.last_observation = minute
+            await asyncio.sleep(2)

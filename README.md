@@ -2,7 +2,7 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 3 is complete and accepted.** Phase 4, Binance market data and instrument universe, is next.
+**Phase 4 is complete and accepted.** Phase 5 adds indicators, strategies, scanner signals, and trade plans.
 
 The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
 
@@ -222,6 +222,41 @@ checks leave it running. After five failed attempts in 15 minutes, wait for the
 The API exposes liveness at `http://127.0.0.1:8000/health` and database readiness
 at `http://127.0.0.1:8000/ready`. The worker runs separately.
 
+### Market Scanner
+
+Open **Market Scanner** after signing in. The lineup refreshes once Binance's
+completed UTC daily candle is available after **8:00 a.m. Manila time**. Each
+eligible BTC, ETH, SOL, or ZEC pair takes one of the 20 slots. Remaining slots
+go to eligible pairs by average daily USDT quote volume over 30 completed UTC
+days. The current lineup stays visible between refreshes. A failed live
+eligibility check or stale or incomplete source makes the affected pair
+unavailable until current data clears the condition.
+
+The worker uses Binance Spot's market-data-only endpoints. Configure the
+listing age, daily quote volume, maximum spread, minimum depth per side, depth
+window, and base-asset favorites in
+[`backend/app/core/market_constants.py`](backend/app/core/market_constants.py).
+The configurable stablecoin exclusion defaults to AEUR, BUSD,
+DAI, EURC, EURI, FDUSD, PAXG, PYUSD, RLUSD, TUSD, U, USD1, USDC, USDE, USDP, USDS,
+USDT, USTC, XAUT, and XUSD. Review changes against current classifications.
+Restart the API and worker after changing settings. Membership changes are
+applied on the next daily publication. [Binance stablecoin classifications](https://www.binance.com/en/price/stablecoins) · [CoinGecko stablecoin classifications](https://www.coingecko.com/en/categories/stablecoins)
+
+For a stalled refresh, check the dashboard and worker logs for
+`market_universe_retry`, confirm the local clock and database readiness, and
+check public Binance connectivity. The worker retries with bounded backoff.
+A late daily bar that could affect selection delays publication until the bar
+arrives. Complete hourly evidence of zero trading can establish an exclusion
+when the resulting 30-day average would be below the volume minimum.
+It rebuilds books from a fresh snapshot after gaps or reconnects. It starts
+with 100 closed bars per live interval, then backfills from the saved
+continuity checkpoint in pages of up to 100 bars. It records ticker, aggregate
+trade, and book observations in UTC minute buckets. The API marks
+the worker stale after 15 seconds without a heartbeat and a pair stale after
+30 seconds without fresh ticker or book evidence. The scanner polls every
+five seconds while the route is visible. A successful recovery restores live
+status and refreshes the lineup if today's publication is due.
+
 ### Trading settings
 
 Open **Settings** to change the trading environment or operation mode. The
@@ -266,6 +301,16 @@ revision and use a verified backup or a forward repair.
 If a local unpublished revision fails, correct it and retry on disposable data.
 For data you need to keep, use a verified backup or an approved forward repair.
 
+Phase 4 revision `20261230_04` adds public market data tables. The candle key
+uses instrument, interval, and UTC open time. The observation key uses
+instrument and UTC minute. Both support ordered time-range reads. The scanner
+reads the most recent daily publication by its UTC date and joins the current
+status for that generation. Apply the revision before starting the updated API
+and worker. The previous processes can continue using their original schema
+contracts while transitioning. If ingestion must stop, stop the worker and
+leave stored data available. Verify the final revision and restart with
+loopback configuration after repair.
+
 ## Local security and operations
 
 The local OS operator and PostgreSQL administrator are trusted. Untrusted
@@ -280,8 +325,8 @@ can access or change the local data.
 | Principal | Authorized access |
 |---|---|
 | Visitor | Health and readiness probes, and login from the documented browser origin |
-| Owner with a valid session | Protected workspace, passive session status, confirmed trading mode changes, and server-side sign-out |
-| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, update environment and mode settings, access trading rows only in an explicit Paper or Live transaction, append global security or environment-scoped audit events |
+| Owner with a valid session | Protected workspace, passive session and scanner status, confirmed trading mode changes, and server-side sign-out |
+| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, update environment and mode settings, access trading rows only in an explicit Paper or Live transaction, append audit events, insert public market symbols, candles and daily publications, and upsert public market observations and health status |
 | `yellow_migration` | Own application schema and objects, seed the owner, apply migrations, and restore application data |
 | Local PostgreSQL administrator | Provision logins, own the database, inspect audit history, and perform backup and recovery |
 
@@ -289,6 +334,10 @@ New installations start in Paper Manual. The configured environment and
 operation mode are stored separately. Scoped links carry their environment.
 Runtime transactions without a selected environment have no access to trading
 rows. The runtime cannot read, edit, delete, or truncate audit history.
+The runtime can read historical scanner publications and append new dates.
+Only the worker uses market-data write paths. The scanner API is an
+owner-authenticated passive read. Public provider data affects market
+availability and cannot alter trading mode or submit orders.
 
 An administrator investigating an unexpected mode change can query
 `audit_events` for `category = 'mode'`. The records show the previous and
@@ -500,6 +549,14 @@ documented runtime and migration roles and synthetic data.
 | Settings and the shared workspace header | A successful change updates both views. Canceling, stale state, and denied changes preserve or refresh the server-confirmed state. Every authenticated Live page displays `LIVE`. | `rtk pnpm test` and the local Chrome workflow |
 | Authenticated trading-mode API and FastAPI startup | The server enforces allowed transitions, rejects unauthorized or cross-origin changes, and restores Manual on restart. The runtime app rejects Live Automated and isolated tests verify its guard. | `rtk pytest -v` against the disposable PostgreSQL target |
 | Phase 2 database upgrade | Revision `20261229_03` grants only the required settings updates and keeps RLS and append-only audit permissions in effect. | `rtk proxy alembic upgrade head`, `rtk proxy alembic current`, and `rtk proxy alembic check` |
+
+### Phase 4 verification map
+
+| Entry point | Expected result | Verification |
+|---|---|---|
+| Market Scanner | Signed-in owner sees ranked membership, favorites, and current availability. The lineup remains visible during a disconnect and the workspace keeps its `LIVE` warning. | Frontend `rtk pnpm test` and local Chrome through Vite, FastAPI, the worker, and a disposable database |
+| Public market worker | UTC ranking and exclusions are reproducible. Duplicate events are ignored and missing candle intervals and book gaps are repaired before availability returns. | Backend `rtk pytest -v` with simulated transport failures and a bounded public Binance connectivity check |
+| Phase 4 database and scanner API | The new grants are limited to public market data. Publication is atomic and append-only. The scanner endpoint requires a valid owner session and polling is passive. | Alembic fresh and upgrade checks and backend `rtk pytest -v` on the disposable PostgreSQL target |
 
 ---
 
