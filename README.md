@@ -2,7 +2,7 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 2 is complete.** Phase 3 is awaiting owner acceptance.
+**Phase 3 is complete and accepted.** Phase 4, Binance market data and instrument universe, is next.
 
 The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
 
