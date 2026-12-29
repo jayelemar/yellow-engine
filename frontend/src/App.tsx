@@ -1,12 +1,49 @@
 
-import { Navigate, Route, Routes } from 'react-router'
+import { Navigate, Route, Routes, useLocation } from 'react-router'
+import { Button } from '@/components/ui/button'
+import { useOwnerSession } from '@/hooks/use-owner-session'
 import AppLayout from './components/layout/AppLayout'
 import PlaceholderPage from './pages/PlaceholderPage'
+import SignInPage from './pages/SignInPage'
+import { TradingModeProvider } from './hooks/use-trading-mode'
 
 function App() {
+  const location = useLocation()
+  const { state, checkSession, recheckExpiredSession, signOut, logoutPending, logoutFailed } = useOwnerSession()
+  const onLoginPage = location.pathname === '/login'
+
+  if (state.kind === 'checking') {
+    return <main className="grid min-h-svh place-items-center p-5"><p role="status">Checking your session…</p></main>
+  }
+
+  if (state.kind === 'unavailable') {
+    return (
+      <main className="grid min-h-svh place-items-center p-5">
+        <div className="grid justify-items-center gap-4 text-center">
+          <p role="alert">{logoutFailed ? 'Sign-out could not be confirmed.' : 'Authentication is unavailable.'}</p>
+          <Button onClick={logoutFailed ? signOut : checkSession} disabled={logoutPending}>
+            {logoutFailed ? 'Retry sign-out' : 'Retry'}
+          </Button>
+        </div>
+      </main>
+    )
+  }
+
+  if (state.kind === 'signed-out') {
+    if (onLoginPage) return <SignInPage expired={state.expired} onSignedIn={checkSession} />
+    return <Navigate to="/login" replace state={{ returnTo: location.pathname + location.search + location.hash }} />
+  }
+
+  if (onLoginPage) {
+    const returnTo: unknown = location.state?.returnTo
+    const isLocalPath = typeof returnTo === 'string' && /^\/(?![\\/])/.test(returnTo)
+    return <Navigate to={isLocalPath ? returnTo : '/dashboard'} replace />
+  }
+
   return (
+    <TradingModeProvider onSessionExpired={recheckExpiredSession}>
     <Routes>
-      <Route element={<AppLayout />}>
+      <Route element={<AppLayout onSignOut={signOut} signingOut={logoutPending} />}>
         <Route index element={<Navigate to="/dashboard" replace />} />
 
         <Route
@@ -54,7 +91,8 @@ function App() {
           element={
             <PlaceholderPage
               title="Settings"
-              description="Manage application preferences and configuration."
+              description="Choose the trading environment and manage Paper automation."
+              settings
             />
           }
         />
@@ -62,6 +100,7 @@ function App() {
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Route>
     </Routes>
+    </TradingModeProvider>
   )
 }
 

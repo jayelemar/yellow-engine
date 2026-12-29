@@ -2,11 +2,12 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from app.core.config import settings
-from app.db.metadata import metadata
+from app.core.config import MigrationSettings
+from app.db.urls import local_postgres_url
+from app.models.schema import metadata
 from sqlalchemy import pool
-from sqlalchemy.engine import Connection
-from sqlalchemy.ext.asyncio import async_engine_from_config
+from sqlalchemy.engine import URL, Connection
+from sqlalchemy.ext.asyncio import create_async_engine
 
 config = context.config
 
@@ -16,11 +17,12 @@ if config.config_file_name is not None:
 target_metadata = metadata
 
 
-def get_database_url() -> str:
-    if settings.database_url is None:
-        raise RuntimeError("DATABASE_URL must be configured before running migrations.")
-
-    return settings.database_url.get_secret_value()
+def get_database_url() -> URL:
+    return local_postgres_url(
+        MigrationSettings().migration_database_url,
+        "MIGRATION_DATABASE_URL",
+        "yellow_migration",
+    )
 
 
 def run_migrations_offline() -> None:
@@ -46,10 +48,11 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_async_migrations() -> None:
-    connectable = async_engine_from_config(
-        {"sqlalchemy.url": get_database_url()},
-        prefix="sqlalchemy.",
+    connectable = create_async_engine(
+        get_database_url(),
         poolclass=pool.NullPool,
+        hide_parameters=True,
+        connect_args={"timeout": 5},
     )
 
     try:

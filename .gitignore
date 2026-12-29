@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+*.dump
+
+# Independent local workflow repository
+.ai/
 
 # Python virtual environments
 .venv/
