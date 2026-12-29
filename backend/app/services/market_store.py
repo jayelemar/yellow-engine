@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from asyncio import Lock
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
+import structlog
 from app.models.schema import (
     market_candle_progress,
     market_candles,
@@ -19,6 +20,7 @@ from app.services.market_rules import Candle, Instrument
 from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 if TYPE_CHECKING:
@@ -28,6 +30,10 @@ WORKER_LOCK = 51731904
 WORKER_STALE_AFTER = timedelta(seconds=15)
 PAIR_STALE_AFTER = timedelta(seconds=30)
 ConnectionState = Literal["starting", "connected", "reconnecting", "stale"]
+
+
+class ScannerPublicationExpired(Exception):
+    """Discard analysis that expired during its savepoint."""
 
 
 class PublishedPair(BaseModel):
@@ -99,11 +105,17 @@ class MarketWriter:
         self.lock = Lock()
 
     @asynccontextmanager
-    async def transaction(self) -> AsyncIterator[AsyncConnection]:
+    async def transaction(
+        self, *, repeatable_read: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
         async with self.lock:
             if self.connection.invalidated:
                 raise OSError("Market data writer connection lost")
             async with self.connection.begin():
+                if repeatable_read:
+                    await self.connection.execute(
+                        text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    )
                 yield self.connection
 
     async def instruments(self, instruments: list[Instrument]) -> dict[str, int]:
@@ -295,8 +307,10 @@ class MarketWriter:
         pairs: list[dict],
         observations: list[dict],
         trades: dict[int, dict[datetime, Trade]] | None = None,
+        *,
+        evaluate: Callable[[AsyncConnection], Awaitable[None]] | None = None,
     ) -> None:
-        async with self.transaction() as db:
+        async with self.transaction(repeatable_read=evaluate is not None) as db:
             status = insert(market_worker_status).values(
                 id=1, connection=connection, updated_at=now
             )
@@ -329,6 +343,25 @@ class MarketWriter:
                 )
             if trades:
                 await upsert_trades(db, trades)
+            if evaluate is not None:
+                try:
+                    async with db.begin_nested():
+                        await evaluate(db)
+                except ScannerPublicationExpired:
+                    pass
+                except (SQLAlchemyError, OSError, ArithmeticError, ValueError) as error:
+                    # A usable connection can still commit public ingestion after
+                    # the scanner savepoint rolls back.
+                    if db.closed or db.invalidated or not db.in_transaction():
+                        raise
+                    if isinstance(error, DBAPIError):
+                        if error.connection_invalidated:
+                            raise
+                        if getattr(error.orig, "sqlstate", None) == "40001":
+                            return
+                    structlog.get_logger(__name__).warning(
+                        "scanner_publication_failed", error_type=type(error).__name__
+                    )
 
 
 async def upsert_trades(

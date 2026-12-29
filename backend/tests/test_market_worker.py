@@ -634,7 +634,9 @@ async def test_live_trade_flush_keeps_arrivals_during_in_flight_write(monkeypatc
     release_write = asyncio.Event()
 
     class StatusStorage(History):
-        async def save_status(self, connection, now, pairs, observations, trades=None):
+        async def save_status(
+            self, connection, now, pairs, observations, trades=None, *, evaluate=None
+        ):
             assert connection == "connected"
             assert now == NOW
             (status,) = pairs

@@ -1,11 +1,12 @@
 import asyncio
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
+from functools import partial
 from typing import NoReturn
 
 import structlog
 from app.core.market_constants import MarketSettings
 from app.services.binance_market import BinanceMarketClient, MarketDataError
-from app.services.market_ingestion import LivePair, MarketFeed
+from app.services.market_ingestion import METADATA_STALE_AFTER, LivePair, MarketFeed
 from app.services.market_rules import Instrument
 from app.services.market_selection import discover_universe
 from app.services.market_store import (
@@ -14,6 +15,8 @@ from app.services.market_store import (
     PublishedPair,
     market_writer,
 )
+from app.services.opportunity_store import OpportunityPublisher
+from app.services.strategy_analysis import Quote
 from asyncpg import PostgresError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -35,6 +38,7 @@ class MarketWorker:
         self.lineup_changed = asyncio.Event()
         self.feed: MarketFeed | None = None
         self.last_connected = False
+        self.opportunities = OpportunityPublisher(settings, clock)
 
     async def run(self, engine: AsyncEngine) -> NoReturn:
         logger = structlog.get_logger(__name__)
@@ -159,42 +163,75 @@ class MarketWorker:
 
     async def persist_status(self, storage: MarketWriter) -> NoReturn:
         while True:
-            now = self.clock()
-            feed = self.feed
-            connection = "reconnecting" if self.last_connected else "starting"
-            pairs = []
-            observations = []
-            sampled = []
-            trades = {}
-            if feed is not None and feed.connected:
-                connection = "connected"
-                minute = now.replace(second=0, microsecond=0)
-                for pair in feed.pairs.values():
-                    reason, observed = pair.availability(now, self.settings)
-                    pairs.append(
-                        {
-                            "instrument_id": pair.instrument_id,
-                            "utc_date": self.lineup_day,
-                            "observed_at": observed,
-                            "last_trade_id": pair.checkpoint,
-                            "reason": reason,
-                        }
-                    )
-                    if pair.dirty_trades:
-                        trades[pair.instrument_id] = pair.dirty_trades.copy()
-                    if (
-                        observed is not None
-                        and now - observed < PAIR_STALE_AFTER
-                        and pair.last_observation != minute
-                    ):
-                        observations.append(pair.observation(minute, self.settings))
-                        sampled.append(pair)
-            await storage.save_status(connection, now, pairs, observations, trades)
-            if feed is not None:
-                for pair in feed.pairs.values():
-                    for bucket, trade in trades.get(pair.instrument_id, {}).items():
-                        if pair.dirty_trades.get(bucket) == trade:
-                            pair.dirty_trades.pop(bucket)
-            for pair in sampled:
-                pair.last_observation = minute
+            await self.persist_snapshot(storage)
             await asyncio.sleep(2)
+
+    async def persist_snapshot(self, storage: MarketWriter) -> None:
+        now = self.clock()
+        feed = self.feed
+        lineup_day = self.lineup_day
+        connection = "reconnecting" if self.last_connected else "starting"
+        pairs, observations, sampled = [], [], []
+        trades, quotes = {}, {}
+        minute = now.replace(second=0, microsecond=0)
+        if feed is not None and feed.connected:
+            connection = "connected"
+            daily_expiry = datetime.combine(now.date() + timedelta(days=1), time(), UTC)
+            for pair in feed.pairs.values():
+                reason, observed = pair.availability(now, self.settings)
+                pairs.append(
+                    {
+                        "instrument_id": pair.instrument_id,
+                        "utc_date": lineup_day,
+                        "observed_at": observed,
+                        "last_trade_id": pair.checkpoint,
+                        "reason": reason,
+                    }
+                )
+                if pair.dirty_trades:
+                    trades[pair.instrument_id] = pair.dirty_trades.copy()
+                observation = pair.observation(minute, self.settings)
+                expires = None
+                if observed is not None and pair.metadata_at is not None:
+                    expires = min(
+                        observed + PAIR_STALE_AFTER,
+                        pair.metadata_at + METADATA_STALE_AFTER,
+                        daily_expiry,
+                    )
+                quotes[pair.instrument_id] = Quote(
+                    price=pair.ticker_price,
+                    ticker_at=pair.ticker_at,
+                    book_at=pair.book_at,
+                    spread_bps=observation["spread_bps"],
+                    bid_depth=observation["bid_depth"],
+                    ask_depth=observation["ask_depth"],
+                    expires_at=expires,
+                    reason=reason,
+                )
+                if (
+                    observed is not None
+                    and now - observed < PAIR_STALE_AFTER
+                    and pair.last_observation != minute
+                ):
+                    observations.append(observation)
+                    sampled.append(pair)
+        await storage.save_status(
+            connection,
+            now,
+            pairs,
+            observations,
+            trades,
+            evaluate=partial(
+                self.opportunities.publish,
+                lineup_day=lineup_day,
+                captured_at=now,
+                quotes=quotes,
+            ),
+        )
+        if feed is not None:
+            for pair in feed.pairs.values():
+                for bucket, trade in trades.get(pair.instrument_id, {}).items():
+                    if pair.dirty_trades.get(bucket) == trade:
+                        pair.dirty_trades.pop(bucket)
+        for pair in sampled:
+            pair.last_observation = minute
