@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { MarketPair } from '@/hooks/use-market-data'
 import App from '../App'
 
 function CurrentPath() {
@@ -214,6 +215,157 @@ async function submitCredentials(user: ReturnType<typeof userEvent.setup>) {
   await user.type(screen.getByLabelText('Password'), 'synthetic-test-password')
   await user.click(screen.getByRole('button', { name: 'Sign in' }))
 }
+
+describe('Market Scanner', () => {
+  const publishedAt = '2026-12-30T00:05:00Z'
+  const pairs: MarketPair[] = [
+    { symbol: 'ETHUSDT', base_asset: 'ETH', favorite: true, rank: 1, average_quote_volume: '20500000.50', available: true, reason: null, observed_at: publishedAt },
+    { symbol: 'ABCUSDT', base_asset: 'ABC', favorite: false, rank: 2, average_quote_volume: '10200000', available: false, reason: 'Order book data is incomplete.', observed_at: publishedAt },
+  ]
+
+  function marketData(connection = 'connected', refreshDue = false, lineup = pairs) {
+    return Response.json({ connection, published_at: publishedAt, updated_at: publishedAt, refresh_due: refreshDue, pairs: lineup })
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(publishedAt))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('keeps the ordered lineup visible through a failed read and worker recovery', async () => {
+    let respond = () => Response.json({ connection: 'starting', published_at: null, updated_at: null, refresh_due: false, pairs: [] })
+    fetchMock.mockImplementation(async (input) => {
+      if (input === '/api/market-data') return respond()
+      if (input === '/api/trading-mode') return tradingMode('live')
+      return session()
+    })
+    await act(async () => { renderApp('/scanner') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(screen.getByText('Starting')).toBeVisible()
+    expect(screen.getByText('No lineup published yet')).toBeVisible()
+
+    respond = () => marketData()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+
+    const [, firstPair, secondPair] = screen.getAllByRole('row')
+    expect(firstPair).toHaveTextContent(/1ETH\/USDT/)
+    expect(firstPair).toHaveTextContent('Favorite')
+    expect(firstPair).toHaveTextContent('20,500,000.5')
+    expect(secondPair).toHaveTextContent(/2ABC\/USDT/)
+    expect(secondPair).toHaveTextContent('Order book data is incomplete.')
+    expect(screen.getByText('Connected')).toBeVisible()
+    expect(screen.getByText('Worker heartbeat').nextElementSibling).toHaveTextContent('5s ago')
+    expect(screen.getByText('Dec 30, 2026, 00:05 UTC')).toBeVisible()
+    expect(screen.getByText('LIVE')).toBeVisible()
+
+    respond = () => new Response(null, { status: 503 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByText('Showing the last published lineup. Pair availability is unconfirmed.')).toBeVisible()
+    expect(firstPair).toHaveTextContent('Unconfirmed')
+
+    respond = () => marketData('reconnecting', true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByText('Reconnecting')).toBeVisible()
+    expect(screen.getByText('Daily lineup refresh is delayed.')).toBeVisible()
+    expect(firstPair).toHaveTextContent('Unconfirmed')
+
+    respond = () => marketData()
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByText('Connected')).toBeVisible()
+    expect(firstPair).toHaveTextContent('Available')
+
+    respond = () => marketData('connected', false, [])
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByText('No eligible pairs')).toBeVisible()
+    expect(screen.queryByRole('table')).toBeNull()
+  })
+
+  it('shows observation ages independently of a fresh worker heartbeat', async () => {
+    fetchMock.mockImplementation(async (input) => {
+      if (input === '/api/trading-mode') return tradingMode()
+      if (input !== '/api/market-data') return session()
+      return marketData('connected', false, [
+        { ...pairs[0], available: false, reason: 'Live market data is stale', observed_at: '2026-12-30T00:03:45Z' },
+        { ...pairs[1], observed_at: null },
+      ])
+    })
+    await act(async () => { renderApp('/scanner') })
+
+    expect(screen.getByText('Worker heartbeat').nextElementSibling).toHaveTextContent('0s ago')
+    const [, firstPair, secondPair] = screen.getAllByRole('row')
+    expect(firstPair).toHaveTextContent('Unavailable')
+    expect(firstPair).toHaveTextContent('Live market data is stale')
+    expect(firstPair).toHaveTextContent(/Last observation\s*1m ago/)
+    expect(firstPair.querySelector('time')).toHaveAttribute('datetime', '2026-12-30T00:03:45Z')
+    expect(secondPair).toHaveTextContent('No observation reported')
+  })
+
+  it('aborts an in-flight read when hidden, expires the lineup on return, and stops polling after navigation', async () => {
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    let requests = 0
+    let pendingSignal: AbortSignal | null | undefined
+    let completeHiddenRead: (response: Response) => void = () => undefined
+    let recover: (response: Response) => void = () => undefined
+    fetchMock.mockImplementation(async (input, init) => {
+      if (input === '/api/trading-mode') return tradingMode()
+      if (input !== '/api/market-data') return session()
+      requests += 1
+      if (requests === 1) return marketData()
+      if (requests === 2) {
+        pendingSignal = init?.signal
+        return new Promise(resolve => { completeHiddenRead = resolve })
+      }
+      return new Promise(resolve => { recover = resolve })
+    })
+    await act(async () => { renderApp('/scanner') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByText('Connected')).toBeVisible()
+    expect(pendingSignal?.aborted).toBe(false)
+
+    visibility.mockReturnValue('hidden')
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(pendingSignal?.aborted).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+    expect(requests).toBe(2)
+
+    visibility.mockReturnValue('visible')
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'))
+      completeHiddenRead(marketData('connected', false, []))
+    })
+    expect(screen.getByText('Stale')).toBeVisible()
+    expect(screen.getByText('ETH/USDT')).toBeVisible()
+    await act(async () => { recover(marketData('connected', false, [])) })
+    expect(screen.getByText('No eligible pairs')).toBeVisible()
+
+    await act(async () => { screen.getByRole('link', { name: 'Dashboard' }).click() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(20_000) })
+    expect(screen.getByRole('heading', { name: 'Dashboard' })).toBeVisible()
+    expect(requests).toBe(3)
+  })
+
+  it('returns to sign-in when a scanner poll detects a revoked session', async () => {
+    let revoked = false
+    fetchMock.mockImplementation(async (input) => {
+      if (input === '/api/trading-mode') return tradingMode()
+      if (revoked) return new Response(null, { status: 401 })
+      return input === '/api/market-data' ? marketData() : session()
+    })
+    await act(async () => { renderApp('/scanner') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(screen.getByText('ETH/USDT')).toBeVisible()
+    revoked = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(screen.getByRole('heading', { name: 'Sign in' })).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('Your session expired.')
+    expect(screen.queryByText('ETH/USDT')).toBeNull()
+  })
+})
 
 describe('Owner session', () => {
   it('waits for the session, then restores the requested page on sign-in', async () => {

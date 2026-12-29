@@ -16,6 +16,8 @@ from app.services.audit import (
     audit_security,
 )
 from app.services.passwords import (
+    MAX_PASSWORD_LENGTH,
+    MIN_SEED_PASSWORD_LENGTH,
     hash_password,
     normalize_email,
     valid_seed_password,
@@ -35,7 +37,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 _INVALID_SEED_CREDENTIALS = (
-    "Set a valid OWNER_EMAIL and an OWNER_PASSWORD of 15–1024 characters "
+    "Set a valid OWNER_EMAIL and an OWNER_PASSWORD of "
+    f"{MIN_SEED_PASSWORD_LENGTH}–{MAX_PASSWORD_LENGTH} characters "
     "without line breaks."
 )
 

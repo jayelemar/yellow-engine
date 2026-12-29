@@ -2,7 +2,7 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 2 is complete.** Phase 3 is awaiting owner acceptance.
+**Phase 5 is complete and accepted.** See the [strategy scanner reference](docs/strategy-scanner.md) for formulas, indicative trade plans, and verification.
 
 The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
 
@@ -142,7 +142,7 @@ git --version
    login can change the schema. The runtime login is limited to application data
    operations. Percent-encode special characters in URL passwords. `OWNER_EMAIL` and
    `OWNER_PASSWORD` are backend-only seed inputs. Use a valid email and a
-   password of 15–1024 characters without line breaks. Use single quotes for
+   password of 9–1024 characters without line breaks. Use single quotes for
    passwords containing spaces, dollar signs, or comment markers. The seed reads
    owner values literally, including expressions such as `${example}`.
 
@@ -153,45 +153,28 @@ git --version
    the existing administrator. Preserve the existing volume and replace the
    Phase 1 administrator URL in `DATABASE_URL` with the `yellow_runtime` URL.
 
-3. Start PostgreSQL, confirm it is healthy, and provision the two logins in
-   the existing database. Run from the repository root.
-
-   ```bash
-   rtk docker compose up -d db
-   rtk docker compose ps
-   rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/scripts/provision_roles.sql
-   rtk docker compose exec db sh -c 'exec psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-   ```
-
-   At the PostgreSQL prompt, set the two login passwords to the values in the
-   corresponding URLs. The commands prompt for passwords without echoing them.
-
-   ```text
-   \password yellow_migration
-   \password yellow_runtime
-   \q
-   ```
-
-4. From the repository root, install Python dependencies and activate the
-   repository-local virtual environment. Then apply migrations and seed the owner
-   from `backend/`.
+3. From the repository root, create the Python environment and install backend
+   dependencies.
 
    ```bash
    rtk proxy python3.12 -m venv .venv
-   source .venv/bin/activate
-   rtk proxy python -m pip install -e './backend[dev]'
-   cd backend
-   rtk proxy alembic upgrade head
-   rtk proxy alembic current
-   rtk proxy python -m app.services.owner_seed
+   rtk proxy .venv/bin/python -m pip install -e './backend[dev]'
    ```
 
-   The seed inserts the normalized email and Argon2id hash in one transaction
-   with its audit record. Running it again with matching credentials reports
-   that the account already exists. Differing credentials exit with an error
-   and preserve the existing account. After seeding, you can remove the
-   `OWNER_*` entries from `.env` and keep the sign-in password in your password
-   manager. Keep `.env` out of Git and frontend configuration.
+4. Start and initialize the local database from the repository root.
+
+   ```bash
+   rtk proxy .venv/bin/python backend/scripts/start_database.py
+   ```
+
+   Startup waits for PostgreSQL, provisions the two application roles, applies
+   migrations, and seeds the owner from `.env`. It sets database role passwords
+   during first setup and uses the existing passwords on later starts. The
+   seeder stores the normalized email and Argon2id hash with its audit record.
+   Matching owner credentials work on repeated starts. A conflict reports that
+   the owner already exists with different credentials and preserves that
+   account. After seeding, both `OWNER_*` values can be removed from `.env`.
+   Keep your sign-in password in your password manager.
 
 5. From `frontend/`, select Node 22.23.1 and install the locked dependencies.
 
@@ -201,7 +184,7 @@ git --version
 
 ## Running the application
 
-With PostgreSQL running and migrations applied, start these processes in
+After the database startup command succeeds, start these processes in
 separate terminals. Activate the repository-root virtual environment with
 `source ../.venv/bin/activate` from `backend/` before the Python commands.
 
@@ -221,6 +204,41 @@ checks leave it running. After five failed attempts in 15 minutes, wait for the
 
 The API exposes liveness at `http://127.0.0.1:8000/health` and database readiness
 at `http://127.0.0.1:8000/ready`. The worker runs separately.
+
+### Market Scanner
+
+Open **Market Scanner** after signing in. The lineup refreshes once Binance's
+completed UTC daily candle is available after **8:00 a.m. Manila time**. Each
+eligible BTC, ETH, SOL, or ZEC pair takes one of the 20 slots. Remaining slots
+go to eligible pairs by average daily USDT quote volume over 30 completed UTC
+days. The current lineup stays visible between refreshes. A failed live
+eligibility check or stale or incomplete source makes the affected pair
+unavailable until current data clears the condition.
+
+The worker uses Binance Spot's market-data-only endpoints. Configure the
+listing age, daily quote volume, maximum spread, minimum depth per side, depth
+window, and base-asset favorites in
+[`backend/app/core/market_constants.py`](backend/app/core/market_constants.py).
+The configurable stablecoin exclusion defaults to AEUR, BUSD,
+DAI, EURC, EURI, FDUSD, PAXG, PYUSD, RLUSD, TUSD, U, USD1, USDC, USDE, USDP, USDS,
+USDT, USTC, XAUT, and XUSD. Review changes against current classifications.
+Restart the API and worker after changing settings. Membership changes are
+applied on the next daily publication. [Binance stablecoin classifications](https://www.binance.com/en/price/stablecoins) · [CoinGecko stablecoin classifications](https://www.coingecko.com/en/categories/stablecoins)
+
+For a stalled refresh, check the dashboard and worker logs for
+`market_universe_retry`, confirm the local clock and database readiness, and
+check public Binance connectivity. The worker retries with bounded backoff.
+A late daily bar that could affect selection delays publication until the bar
+arrives. Complete hourly evidence of zero trading can establish an exclusion
+when the resulting 30-day average would be below the volume minimum.
+It rebuilds books from a fresh snapshot after gaps or reconnects. It starts
+with 100 closed bars per live interval, then backfills from the saved
+continuity checkpoint in pages of up to 100 bars. It records ticker, aggregate
+trade, and book observations in UTC minute buckets. The API marks
+the worker stale after 15 seconds without a heartbeat and a pair stale after
+30 seconds without fresh ticker or book evidence. The scanner polls every
+five seconds while the route is visible. A successful recovery restores live
+status and refreshes the lineup if today's publication is due.
 
 ### Trading settings
 
@@ -266,6 +284,16 @@ revision and use a verified backup or a forward repair.
 If a local unpublished revision fails, correct it and retry on disposable data.
 For data you need to keep, use a verified backup or an approved forward repair.
 
+Phase 4 revision `20261230_04` adds public market data tables. The candle key
+uses instrument, interval, and UTC open time. The observation key uses
+instrument and UTC minute. Both support ordered time-range reads. The scanner
+reads the most recent daily publication by its UTC date and joins the current
+status for that generation. Apply the revision before starting the updated API
+and worker. The previous processes can continue using their original schema
+contracts while transitioning. If ingestion must stop, stop the worker and
+leave stored data available. Verify the final revision and restart with
+loopback configuration after repair.
+
 ## Local security and operations
 
 The local OS operator and PostgreSQL administrator are trusted. Untrusted
@@ -280,8 +308,8 @@ can access or change the local data.
 | Principal | Authorized access |
 |---|---|
 | Visitor | Health and readiness probes, and login from the documented browser origin |
-| Owner with a valid session | Protected workspace, passive session status, confirmed trading mode changes, and server-side sign-out |
-| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, update environment and mode settings, access trading rows only in an explicit Paper or Live transaction, append global security or environment-scoped audit events |
+| Owner with a valid session | Protected workspace, passive session and scanner status, confirmed trading mode changes, and server-side sign-out |
+| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, update environment and mode settings, access trading rows only in an explicit Paper or Live transaction, append audit events, insert public market symbols, candles and daily publications, and upsert public market observations and health status |
 | `yellow_migration` | Own application schema and objects, seed the owner, apply migrations, and restore application data |
 | Local PostgreSQL administrator | Provision logins, own the database, inspect audit history, and perform backup and recovery |
 
@@ -289,6 +317,10 @@ New installations start in Paper Manual. The configured environment and
 operation mode are stored separately. Scoped links carry their environment.
 Runtime transactions without a selected environment have no access to trading
 rows. The runtime cannot read, edit, delete, or truncate audit history.
+The runtime can read historical scanner publications and append new dates.
+Only the worker uses market-data write paths. The scanner API is an
+owner-authenticated passive read. Public provider data affects market
+availability and cannot alter trading mode or submit orders.
 
 An administrator investigating an unexpected mode change can query
 `audit_events` for `category = 'mode'`. The records show the previous and
@@ -348,8 +380,7 @@ and worker pointed at their current database until restore verification is done.
    )
    ```
 
-2. Create and provision a separate database. For a new cluster, also set the
-   two role passwords using the initial setup procedure. Drop the empty default
+2. Create and provision a separate database. Drop the empty default
    `public` schema from the new target so the archive can recreate it. The local
    administrator restores the archived ownership, grants, and row policies. Set
    `archive` to the successful backup path you selected.
@@ -362,6 +393,11 @@ and worker pointed at their current database until restore verification is done.
      rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d binance_trading_restore -c "DROP SCHEMA public"' &&
      rtk proxy docker compose exec -T db sh -c 'exec pg_restore -U "$POSTGRES_USER" -d binance_trading_restore --single-transaction --exit-on-error' < "$archive"
    ```
+
+   In a fresh cluster, open an administrator `psql` session after provisioning
+   the roles. Run `\password yellow_migration` and `\password yellow_runtime`
+   with the passwords for the restored database's connection URLs before
+   connecting either role.
 
 3. Before connecting any API or worker to the restored database, revoke every
    restored session and record that action. The same transaction works on the
@@ -429,7 +465,7 @@ From `frontend/` on Node 22.23.1, run `rtk pnpm test`, `rtk pnpm lint`, and
 
 | Workflow | Expected behavior and verification |
 |---|---|
-| Owner seed after migrations | One usable owner account across repeats and concurrent seeds. `backend/tests/test_phase_two.py` exercises seeded login and safe failures. |
+| Local database startup and owner seed | Verify first startup and a repeat on disposable PostgreSQL using `backend/scripts/start_database.py`. Sign in with the seeded owner and confirm that conflicting credentials preserve the account. `backend/tests/test_phase_two.py` covers the seed, login, and access boundaries. |
 | Sign-in and protected routes | A signed-out visit to `/reports` opens sign-in. Verify login, refresh, bad credentials, throttling, unavailable service, and expiry in `frontend/src/test/App.test.tsx` and the backend integration suite. Use local Chrome on `http://localhost:5173` to verify the same-origin proxy and Secure cookie. |
 | Sign-out | The header action clears the browser cookie. A replay of the old session returns 401. Verify in the frontend and backend suites and in local Chrome. |
 | Database boundaries and recovery | Validate both migration paths, runtime audit permissions, scoped reads and writes, and pooled connection reset. Run the [backup and restore drill](#backup-and-restore-drill) with synthetic records. |
@@ -500,6 +536,14 @@ documented runtime and migration roles and synthetic data.
 | Settings and the shared workspace header | A successful change updates both views. Canceling, stale state, and denied changes preserve or refresh the server-confirmed state. Every authenticated Live page displays `LIVE`. | `rtk pnpm test` and the local Chrome workflow |
 | Authenticated trading-mode API and FastAPI startup | The server enforces allowed transitions, rejects unauthorized or cross-origin changes, and restores Manual on restart. The runtime app rejects Live Automated and isolated tests verify its guard. | `rtk pytest -v` against the disposable PostgreSQL target |
 | Phase 2 database upgrade | Revision `20261229_03` grants only the required settings updates and keeps RLS and append-only audit permissions in effect. | `rtk proxy alembic upgrade head`, `rtk proxy alembic current`, and `rtk proxy alembic check` |
+
+### Phase 4 verification map
+
+| Entry point | Expected result | Verification |
+|---|---|---|
+| Market Scanner | Signed-in owner sees ranked membership, favorites, and current availability. The lineup remains visible during a disconnect and the workspace keeps its `LIVE` warning. | Frontend `rtk pnpm test` and local Chrome through Vite, FastAPI, the worker, and a disposable database |
+| Public market worker | UTC ranking and exclusions are reproducible. Duplicate events are ignored and missing candle intervals and book gaps are repaired before availability returns. | Backend `rtk pytest -v` with simulated transport failures and a bounded public Binance connectivity check |
+| Phase 4 database and scanner API | The new grants are limited to public market data. Publication is atomic and append-only. The scanner endpoint requires a valid owner session and polling is passive. | Alembic fresh and upgrade checks and backend `rtk pytest -v` on the disposable PostgreSQL target |
 
 ---
 

@@ -4,6 +4,7 @@ import socket
 import sys
 from collections.abc import AsyncIterator
 from hashlib import sha256
+from secrets import token_hex
 from uuid import uuid4
 
 import pytest
@@ -32,7 +33,7 @@ pytestmark = pytest.mark.skipif(
     reason="Requires a disposable migrated PostgreSQL database",
 )
 EMAIL = "phase-two-test@example.com"
-PASSWORD = "synthetic-test-password"
+PASSWORD = token_hex(5)[:9]
 HEADERS = {"Origin": "http://localhost:5173"}
 AUTH = "/api/auth"
 COOKIE = api_auth.COOKIE_NAME
@@ -148,7 +149,7 @@ async def test_seed_concurrency_repeats_and_safe_conflict(databases, client):
         ("invalid-example", PASSWORD),
         (EMAIL, ""),
         (EMAIL, "replace_with_owner_password"),
-        (EMAIL, "short"),
+        (EMAIL, PASSWORD[:-1]),
         (EMAIL, "synthetic-password\nline"),
         (EMAIL, "synthetic-password\rline"),
     ],
@@ -523,7 +524,10 @@ async def test_runtime_permissions_audit_and_environment_policies(databases):
         await connection.execute(
             text(
                 "TRUNCATE orders, fills, risk_events, watchlist, market_instruments, "
-                "signals, trade_plans, positions RESTART IDENTITY"
+                "signals, trade_plans, positions, market_candles, "
+                "market_candle_progress, market_observations, "
+                "market_pair_status, market_universes, market_worker_status "
+                "RESTART IDENTITY"
             )
         )
         instrument = await connection.scalar(

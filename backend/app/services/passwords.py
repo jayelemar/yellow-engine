@@ -4,7 +4,7 @@ from argon2.exceptions import InvalidHashError, VerificationError
 from email_validator import EmailNotValidError, validate_email
 
 MAX_PASSWORD_LENGTH = 1024
-_MIN_SEED_PASSWORD_LENGTH = 15
+MIN_SEED_PASSWORD_LENGTH = 9
 _hasher = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4)
 _password_workers = CapacityLimiter(2)
 # A valid Argon2id hash with the same cost as a provisioned password.
@@ -26,7 +26,7 @@ def normalize_email(value: str) -> str | None:
 
 def valid_seed_password(value: str) -> bool:
     return (
-        _MIN_SEED_PASSWORD_LENGTH <= len(value) <= MAX_PASSWORD_LENGTH
+        MIN_SEED_PASSWORD_LENGTH <= len(value) <= MAX_PASSWORD_LENGTH
         and bool(value.strip())
         and "\r" not in value
         and "\n" not in value

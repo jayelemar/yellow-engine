@@ -3,6 +3,7 @@ from sqlalchemy import (
     BigInteger,
     CheckConstraint,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -92,6 +93,99 @@ market_instruments = Table(
     Column("quote_asset", String(20), nullable=False),
 )
 
+market_candles = Table(
+    "market_candles",
+    metadata,
+    Column(
+        "instrument_id",
+        BigInteger,
+        ForeignKey("market_instruments.id"),
+        primary_key=True,
+    ),
+    Column("interval", String(3), primary_key=True),
+    Column("opened_at", TIMESTAMP, primary_key=True),
+    Column("open", AMOUNT, nullable=False),
+    Column("high", AMOUNT, nullable=False),
+    Column("low", AMOUNT, nullable=False),
+    Column("close", AMOUNT, nullable=False),
+    Column("volume", AMOUNT, nullable=False),
+    Column("quote_volume", AMOUNT, nullable=False),
+    CheckConstraint(
+        "interval IN ('1m', '5m', '15m', '1h', '4h', '1d')", name="interval"
+    ),
+)
+
+market_candle_progress = Table(
+    "market_candle_progress",
+    metadata,
+    Column(
+        "instrument_id",
+        BigInteger,
+        ForeignKey("market_instruments.id"),
+        primary_key=True,
+    ),
+    Column("interval", String(3), primary_key=True),
+    Column("through_opened_at", TIMESTAMP, nullable=False),
+    CheckConstraint("interval IN ('1m', '5m', '15m', '1h', '4h')", name="interval"),
+)
+
+market_observations = Table(
+    "market_observations",
+    metadata,
+    Column(
+        "instrument_id",
+        BigInteger,
+        ForeignKey("market_instruments.id"),
+        primary_key=True,
+    ),
+    Column("observed_minute", TIMESTAMP, primary_key=True),
+    Column("ticker_price", AMOUNT),
+    Column("trade_id", BigInteger),
+    Column("trade_price", AMOUNT),
+    Column("trade_quantity", AMOUNT),
+    Column("spread_bps", AMOUNT),
+    Column("bid_depth", AMOUNT),
+    Column("ask_depth", AMOUNT),
+)
+
+market_universes = Table(
+    "market_universes",
+    metadata,
+    Column("utc_date", Date, primary_key=True),
+    timestamp("published_at"),
+    Column("pairs", JSONB, nullable=False),
+    Column("evidence", JSONB, nullable=False),
+    CheckConstraint("jsonb_array_length(pairs) <= 20", name="capacity"),
+)
+
+market_worker_status = Table(
+    "market_worker_status",
+    metadata,
+    singleton(),
+    timestamp("updated_at"),
+    Column("connection", String(12), nullable=False),
+    CheckConstraint("id = 1", name="singleton"),
+    CheckConstraint(
+        "connection IN ('starting', 'connected', 'reconnecting')",
+        name="connection",
+    ),
+)
+
+market_pair_status = Table(
+    "market_pair_status",
+    metadata,
+    Column(
+        "instrument_id",
+        BigInteger,
+        ForeignKey("market_instruments.id"),
+        primary_key=True,
+    ),
+    Column("utc_date", Date, nullable=False),
+    Column("observed_at", TIMESTAMP),
+    Column("last_trade_id", BigInteger),
+    Column("reason", String(160)),
+)
+
 strategy_definitions = Table(
     "strategy_definitions",
     metadata,
@@ -109,8 +203,12 @@ strategy_versions = Table(
     ),
     Column("version", Integer, nullable=False),
     Column("parameters", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    Column("scanner_strategy", String(32)),
     timestamp(),
     UniqueConstraint("strategy_id", "version"),
+    UniqueConstraint(
+        "scanner_strategy", "version", name="uq_strategy_versions_scanner_version"
+    ),
     CheckConstraint("version > 0", name="positive_version"),
 )
 
@@ -170,6 +268,14 @@ signals = scoped_table(
     operation_mode(),
     Column("state", String(32), nullable=False),
     Column("details", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    Column("evaluation_identity", String(120)),
+    UniqueConstraint(
+        "environment",
+        "instrument_id",
+        "strategy_version_id",
+        "evaluation_identity",
+        name="uq_signals_evaluation_identity",
+    ),
     valid_mode(),
 )
 

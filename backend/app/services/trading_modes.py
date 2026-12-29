@@ -103,8 +103,8 @@ async def audit_mode(
     )
 
 
-async def _read_state(
-    connection: AsyncConnection, *, for_write: bool = False
+async def read_mode_state(
+    connection: AsyncConnection, *, for_write: bool = False, lock: bool = True
 ) -> TradingModeState:
     query = select(
         app_settings.c.environment,
@@ -112,7 +112,8 @@ async def _read_state(
         app_settings.c.updated_at,
     ).where(app_settings.c.id == 1)
     # A status read can follow a timed-out write that is still committing.
-    query = query.with_for_update(read=not for_write)
+    if lock:
+        query = query.with_for_update(read=not for_write)
     environment, mode, revision = (await connection.execute(query)).one()
     return TradingModeState(Environment(environment), OperationMode(mode), revision)
 
@@ -169,7 +170,7 @@ class TradingModeService:
     async def _reset(self) -> None:
         async with self.database.begin() as connection:
             await connection.execute(text("SET LOCAL lock_timeout = '1s'"))
-            previous = await _read_state(connection, for_write=True)
+            previous = await read_mode_state(connection, for_write=True)
             if previous.operation_mode == OperationMode.AUTOMATED:
                 target = TradingSettings(previous.environment, OperationMode.MANUAL)
                 await _write_state(connection, target)
@@ -179,7 +180,7 @@ class TradingModeService:
     async def read(self) -> TradingModeState:
         await self._ensure_started()
         async with self.database.connect() as connection:
-            return await _read_state(connection)
+            return await read_mode_state(connection)
 
     async def change(
         self,
@@ -195,7 +196,7 @@ class TradingModeService:
     ) -> TradingModeState:
         await self._ensure_started()
         async with self.database.begin() as connection:
-            previous = await _read_state(connection, for_write=True)
+            previous = await read_mode_state(connection, for_write=True)
             try:
                 changed = await self._check_transition(
                     connection, previous, target, expected_revision, confirmed=confirmed
