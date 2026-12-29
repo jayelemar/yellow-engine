@@ -1,5 +1,6 @@
 
 import { useLocation, NavLink, Outlet } from 'react-router'
+import { Button } from '@/components/ui/button'
 import {
   Activity,
   BookOpen,
@@ -33,7 +34,13 @@ const navigationItems = [
   { label: 'Settings', path: '/settings', icon: Settings },
 ]
 
-export default function AppLayout() {
+export default function AppLayout({
+  onSignOut,
+  signingOut,
+}: {
+  onSignOut: () => void
+  signingOut: boolean
+}) {
   const location = useLocation()
 
   return (
@@ -104,10 +111,13 @@ export default function AppLayout() {
             Personal Trading Workspace
           </span>
 
-          <div className="ml-auto">
-            <span className="rounded-md border bg-muted px-2.5 py-1 text-xs font-medium tracking-wide text-muted-foreground">
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <span className="hidden rounded-md border bg-muted px-2.5 py-1 text-xs font-medium tracking-wide text-muted-foreground sm:inline">
               LOCAL
             </span>
+            <Button variant="outline" size="sm" onClick={onSignOut} disabled={signingOut}>
+              {signingOut ? 'Signing out…' : 'Sign out'}
+            </Button>
           </div>
         </header>
 

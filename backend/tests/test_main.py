@@ -4,7 +4,7 @@ from app.main import app
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import OperationalError
 
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1:8000")
 
 
 def test_health_check() -> None:

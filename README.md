@@ -2,9 +2,9 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 1 is complete.** Phase 2 is awaiting owner authorization.
+**Phase 1 is complete.** Phase 2 owner acceptance is pending.
 
-The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README documents how to work with the current implementation; it does not replace the project plan.
+The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
 
 ---
 
@@ -53,23 +53,31 @@ binance-app/
 ├── backend/
 │   ├── app/
 │   │   ├── api/
+│   │   │   ├── auth.py
 │   │   │   └── health.py
 │   │   ├── core/
 │   │   │   ├── config.py
 │   │   │   └── logging.py
 │   │   ├── db/
 │   │   │   ├── database.py
-│   │   │   └── metadata.py
+│   │   │   ├── metadata.py
+│   │   │   └── urls.py
+│   │   ├── models/
+│   │   │   └── schema.py
+│   │   ├── services/
 │   │   ├── main.py
 │   │   └── worker.py
 │   ├── migrations/
 │   │   ├── env.py
 │   │   ├── script.py.mako
 │   │   └── versions/
+│   ├── scripts/
+│   │   └── provision_roles.sql
 │   ├── tests/
 │   │   ├── test_config.py
 │   │   ├── test_logging.py
 │   │   ├── test_main.py
+│   │   ├── test_phase_two.py
 │   │   └── test_worker.py
 │   ├── alembic.ini
 │   └── pyproject.toml
@@ -85,7 +93,6 @@ binance-app/
 │   ├── package.json
 │   ├── pnpm-lock.yaml
 │   └── vite.config.ts
-├── .env
 ├── .env.example
 ├── .gitignore
 ├── compose.yaml
@@ -120,192 +127,229 @@ git --version
 
 ## Initial setup
 
-### 1. Clone or open the repository
+1. From the repository root, create `.env` from [the example](.env.example)
+   if you do not already have one. Restrict it to your local user.
 
-```bash
-git clone <repository-url>
-cd binance-app
-```
+   ```bash
+   rtk cp -n .env.example .env
+   rtk chmod 600 .env
+   ```
 
-If the repository is already on your machine, navigate to its existing directory instead.
+2. Set separate passwords for the PostgreSQL administrator, migration login,
+   runtime login, and application owner. Put the two PostgreSQL login URLs in
+   `MIGRATION_DATABASE_URL` and `DATABASE_URL`, respectively. Both logins connect
+   to one database at the Compose loopback address `127.0.0.1:5433`. The migration
+   login can change the schema. The runtime login is limited to application data
+   operations. Percent-encode special characters in URL passwords. `OWNER_EMAIL` and
+   `OWNER_PASSWORD` are backend-only seed inputs. Use a valid email and a
+   password of 15–1024 characters without line breaks. Use single quotes for
+   passwords containing spaces, dollar signs, or comment markers. The seed reads
+   owner values literally, including expressions such as `${example}`.
 
-### 2. Configure environment variables
+   For a fresh volume, use `binance_admin` as `POSTGRES_USER`. For an existing
+   Phase 1 volume, keep its original `POSTGRES_DB`, `POSTGRES_USER`, and
+   administrator password. The Docker entrypoint uses those variables when it
+   first initializes an empty volume. Changing them cannot recreate or rename
+   the existing administrator. Preserve the existing volume and replace the
+   Phase 1 administrator URL in `DATABASE_URL` with the `yellow_runtime` URL.
 
-Create your local environment file using the example:
+3. Start PostgreSQL, confirm it is healthy, and provision the two logins in
+   the existing database. Run from the repository root.
 
-```bash
-cp .env.example .env
-```
+   ```bash
+   rtk docker compose up -d db
+   rtk docker compose ps
+   rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < backend/scripts/provision_roles.sql
+   rtk docker compose exec db sh -c 'exec psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+   ```
 
-Edit `.env` and configure the required application and PostgreSQL settings.
+   At the PostgreSQL prompt, set the two login passwords to the values in the
+   corresponding URLs. The commands prompt for passwords without echoing them.
 
-Restrict access to the file:
+   ```text
+   \password yellow_migration
+   \password yellow_runtime
+   \q
+   ```
 
-```bash
-chmod 600 .env
-```
+4. From the repository root, install Python dependencies and activate the
+   repository-local virtual environment. Then apply migrations and seed the owner
+   from `backend/`.
 
-**Security requirements:**
+   ```bash
+   rtk proxy python3.12 -m venv .venv
+   source .venv/bin/activate
+   rtk proxy python -m pip install -e './backend[dev]'
+   cd backend
+   rtk proxy alembic upgrade head
+   rtk proxy alembic current
+   rtk proxy python -m app.services.owner_seed
+   ```
 
-- Never commit `.env`.
-- Never paste actual credentials into source code or documentation.
-- Keep Binance credentials backend-only when Binance integration is implemented.
-- Do not expose secrets in frontend code, logs, error messages, or AI requests.
-- Keep `.env.example` limited to placeholder values.
+   The seed inserts the normalized email and Argon2id hash in one transaction
+   with its audit record. Running it again with matching credentials reports
+   that the account already exists. Differing credentials exit with an error
+   and preserve the existing account. After seeding, you can remove the
+   `OWNER_*` entries from `.env` and keep the sign-in password in your password
+   manager. Keep `.env` out of Git and frontend configuration.
 
-### 3. Start PostgreSQL
+5. From `frontend/`, select Node 22.23.1 and install the locked dependencies.
 
-From the repository root:
-
-```bash
-docker compose up -d db
-```
-
-Check its status:
-
-```bash
-docker compose ps
-```
-
-PostgreSQL must report healthy before starting the backend.
-
-**Database port:** PostgreSQL is exposed on `127.0.0.1:5433` to avoid conflicts with other local PostgreSQL installations.
-
-The database uses a persistent Docker named volume.
-
-### 4. Set up the Python backend
-
-Navigate to the backend directory:
-
-```bash
-cd backend
-```
-
-Create a virtual environment:
-
-```bash
-python3.12 -m venv .venv
-```
-
-Activate it:
-
-```bash
-source .venv/bin/activate
-```
-
-Install the project and development dependencies:
-
-```bash
-python -m pip install --upgrade pip
-pip install -e ".[dev]"
-```
-
-### 5. Set up the frontend
-
-Open another terminal from the repository root:
-
-```bash
-cd frontend
-```
-
-Install dependencies:
-
-```bash
-pnpm install
-```
-
----
+   ```bash
+   rtk proxy fnm exec --using=22.23.1 rtk pnpm install --frozen-lockfile
+   ```
 
 ## Running the application
 
-Start PostgreSQL first, then run the backend API, background worker, and frontend in separate terminals.
+With PostgreSQL running and migrations applied, start these processes in
+separate terminals. Activate the repository-root virtual environment with
+`source ../.venv/bin/activate` from `backend/` before the Python commands.
 
-### Start the API
+| Directory | Command |
+|---|---|
+| `backend/` | `rtk proxy uvicorn app.main:app --reload --no-access-log` |
+| `backend/` | `rtk proxy python -m app.worker` |
+| `frontend/` | `rtk proxy fnm exec --using=22.23.1 rtk pnpm dev` |
 
-Terminal 1:
+Open [http://localhost:5173](http://localhost:5173) in Chrome and sign in with the
+seeded owner credentials. The browser forwards auth requests through the Vite
+`/api` proxy. Use **Sign out** in the workspace header to revoke the session. Sign
+in again after 30 minutes without authenticated activity or after 12 hours
+total. A passive status check does not reset the idle timer. After five failed
+attempts in 15 minutes, wait for the 15-minute lock to expire.
 
-```bash
-cd backend
-source .venv/bin/activate
-uvicorn app.main:app --reload
-```
-
-The API is available at:
-
-- Health: http://127.0.0.1:8000/health
-- Readiness: http://127.0.0.1:8000/ready
-- API documentation: http://127.0.0.1:8000/docs
-
-The health endpoint checks whether the application is running.
-
-The readiness endpoint checks PostgreSQL connectivity.
-
-### Start the background worker
-
-Terminal 2:
-
-```bash
-cd backend
-source .venv/bin/activate
-python -m app.worker
-```
-
-The worker runs independently of the API process and currently provides a minimal lifecycle skeleton.
-
-Actual background tasks will be introduced in later phases.
-
-### Start the frontend
-
-Terminal 3:
-
-```bash
-cd frontend
-pnpm dev
-```
-
-Vite displays the local development URL in the terminal. The default URL is:
-
-http://localhost:5173
-
-The frontend currently provides the application shell, navigation, and placeholder pages.
-
----
+The API exposes liveness at `http://127.0.0.1:8000/health` and database readiness
+at `http://127.0.0.1:8000/ready`. The worker runs separately.
 
 ## Database migrations
 
-Alembic manages database schema changes.
+Use `MIGRATION_DATABASE_URL` and run Alembic commands from `backend/` with the
+virtual environment active. Apply the schema with `rtk proxy alembic upgrade head`
+and confirm the revision with `rtk proxy alembic current`. Run
+`rtk proxy alembic check` to compare the schema with SQLAlchemy metadata. API
+and worker startup leave schema changes to Alembic.
 
-From the backend directory, with the virtual environment active:
+Phase 2 adds its schema to a fresh database or the Phase 1 baseline, which has no
+application revisions to stamp or backfill. Provision roles before upgrading.
+If a local unpublished revision fails, correct it and retry on disposable data.
+For data you need to keep, use a verified backup or an approved forward repair.
 
-Check the current migration revision:
+## Local security and operations
 
-```bash
-alembic current
+The local OS operator and PostgreSQL administrator are trusted. Untrusted
+websites, malformed requests, and visitors without a valid session are outside
+the owner boundary. The API checks the browser Host and Origin on auth writes
+and authenticates session requests on the server. It stores only password
+hashes and session token verifiers. The browser keeps the session token in a
+host-only, Secure, HttpOnly, SameSite=Strict cookie. Keep both servers on
+loopback. A process that controls the local host or the database administrator
+can access or change the local data.
+
+| Principal | Authorized access |
+|---|---|
+| Visitor | Health and readiness probes, and login from the documented browser origin |
+| Owner with a valid session | Protected workspace, passive session status, and server-side sign-out |
+| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, access trading rows only in an explicit Paper or Live transaction, append global security or environment-scoped audit events |
+| `yellow_migration` | Own application schema and objects, seed the owner, apply migrations, and restore application data |
+| Local PostgreSQL administrator | Provision logins, own the database, inspect audit history, and perform backup and recovery |
+
+New installations start in Paper Manual. The configured environment and
+operation mode are stored separately. Scoped links carry their environment.
+Runtime transactions without a selected environment have no access to trading
+rows. The runtime cannot read, edit, delete, or truncate audit history.
+
+### Authentication incident response
+
+The owner monitors audit history locally. Run the following in the administrator's
+`psql` session when login failures recur or the app reports throttling. Any
+`throttled` event or five or more denials in the last 15 minutes triggers review.
+
+```sql
+SELECT action, outcome, count(*), max(occurred_at) AS latest
+FROM audit_events
+WHERE category = 'security'
+  AND occurred_at >= now() - interval '15 minutes'
+  AND outcome IN ('denied', 'throttled')
+GROUP BY action, outcome
+ORDER BY latest DESC;
 ```
 
-View migration history:
+Use the correlation ID and safe reason to investigate a specific event. If the API
+logs `auth_store_unavailable` or `auth_denial_audit_unavailable`, check `/ready`
+and PostgreSQL health. A failed audit write leaves a structured log signal.
 
-```bash
-alembic history
-```
+If the activity is unexpected, stop the API and worker, keep the database on
+loopback, and preserve the protected audit history using the backup procedure
+below. Revoke outstanding sessions as shown in that procedure, then verify the
+local process and database access before restarting. If credentials may be
+compromised, resolve credential replacement with the owner before reopening
+access. Verify the previous session returns 401 and a new owner login succeeds.
+This local workflow uses owner inspection. Automated alerting and CI security
+scanning are rollout work before remote deployment.
 
-Apply migrations:
+### Backup and restore drill
 
-```bash
-alembic upgrade head
-```
+Run from the repository root against the local Compose PostgreSQL instance.
+Use a trusted source archive and an unused restore database name. Keep the API
+and worker pointed at their current database until restore verification is done.
 
-Create a migration after actual SQLAlchemy Core table definitions or schema changes have been introduced:
+1. Create a consistent custom-format dump of the application's `public`
+   schema. It includes sensitive owner, session, trading, and audit data. Keep
+   it in a private directory or encrypted storage and restrict access. Each
+   run creates a private directory and prints the archive path after the dump
+   succeeds. Keep your previous archive until you have verified the new one.
 
-```bash
-alembic revision --autogenerate -m "describe_schema_change"
-```
+   ```bash
+   (
+     umask 077
+     backup_dir=$(rtk proxy mktemp -d ./yellow-engine-backup.XXXXXXXX) || exit 1
+     partial="$backup_dir/yellow-engine.partial.dump"
+     trap 'rtk proxy rm -f "$partial"' EXIT
 
-Review every generated migration before applying it.
+     rtk proxy docker compose exec -T db sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --schema=public' > "$partial" &&
+       rtk proxy mv "$partial" "$backup_dir/yellow-engine.dump" &&
+       printf '%s\n' "$backup_dir/yellow-engine.dump"
+   )
+   ```
 
-Database schema changes must be managed through Alembic migrations. Application startup must not automatically create or mutate the database schema.
+2. Create and provision a separate database. For a new cluster, also set the
+   two role passwords using the initial setup procedure. Drop the empty default
+   `public` schema from the new target so the archive can recreate it. The local
+   administrator restores the archived ownership, grants, and row policies. Set
+   `archive` to the successful backup path you selected.
 
-The initial Phase 1 foundation has no application domain tables or migration revisions yet. An empty migration should not be created just to initialize migration history.
+   ```bash
+   archive='./yellow-engine-backup.REPLACE_ME/yellow-engine.dump'
+   test -f "$archive" && test -r "$archive" &&
+     rtk docker compose exec -T db sh -c 'exec createdb -U "$POSTGRES_USER" --template=template0 binance_trading_restore' &&
+     rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d binance_trading_restore' < backend/scripts/provision_roles.sql &&
+     rtk docker compose exec -T db sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d binance_trading_restore -c "DROP SCHEMA public"' &&
+     rtk proxy docker compose exec -T db sh -c 'exec pg_restore -U "$POSTGRES_USER" -d binance_trading_restore --single-transaction --exit-on-error' < "$archive"
+   ```
+
+3. Before connecting any API or worker to the restored database, revoke every
+   restored session and record that action. The same transaction works on the
+   original database during incident response after confirming the target.
+
+   ```bash
+   rtk proxy docker compose exec -T db psql -X -v ON_ERROR_STOP=1 -U yellow_migration -d binance_trading_restore <<'SQL'
+   BEGIN;
+   UPDATE sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+   INSERT INTO audit_events (id, category, action, target, outcome, correlation_id)
+   VALUES (gen_random_uuid(), 'security', 'session_revocation', 'owner_session',
+           'success', gen_random_uuid());
+   COMMIT;
+   SQL
+   ```
+
+4. Point temporary migration and runtime configuration at the restored database.
+   Run `rtk proxy alembic current` and check that the revision matches the source.
+   Confirm that a prior cookie returns 401 and that a fresh owner sign-in and
+   sign-out work. As `yellow_runtime`, verify that queries within a Paper
+   transaction return Paper rows, queries within a Live transaction return Live
+   rows, and queries without a selected environment return neither. Verify that
+   a security audit insert succeeds and that attempts to update, delete, or
+   truncate audit history fail. Reopen access only after these checks pass.
 
 ---
 
@@ -337,46 +381,22 @@ Use it only when you intentionally want to permanently delete the local database
 
 ## Testing and code quality
 
-### Backend
+From `backend/` with the virtual environment active, run `rtk pytest -v`,
+`rtk proxy ruff check .`, and `rtk proxy ruff format --check .`. The full
+integration suite requires matching runtime and migration URLs for a migrated,
+disposable database named `phase_two_*`. Set `PHASE_TWO_TEST_DATABASE` to that
+exact name. The suite resets synthetic owner, session, audit, and trading data on
+that target. Use an empty validation database with synthetic credentials.
 
-Run from the `backend/` directory with the virtual environment activated:
+From `frontend/` on Node 22.23.1, run `rtk pnpm test`, `rtk pnpm lint`, and
+`rtk pnpm build`. The build runs TypeScript compilation before Vite.
 
-```bash
-pytest -v
-ruff check .
-ruff format --check .
-```
-
-Current backend tests cover:
-
-- Configuration defaults and validation.
-- Environment variable overrides.
-- Secret-safe database URL settings.
-- Sensitive-data redaction.
-- Health endpoint behavior.
-- Readiness endpoint behavior.
-- Database unavailable behavior.
-- Worker database-engine cleanup during shutdown.
-
-### Frontend
-
-Run from the `frontend/` directory:
-
-```bash
-pnpm test
-pnpm lint
-pnpm build
-```
-
-Frontend tests currently cover:
-
-- Root route redirection.
-- Dashboard, scanner, journal, reports, and settings routes.
-- Unknown route handling.
-- Sidebar navigation.
-- Active navigation state.
-
-The production build runs TypeScript project compilation before Vite builds the frontend assets.
+| Workflow | Expected behavior and verification |
+|---|---|
+| Owner seed after migrations | One usable owner account across repeats and concurrent seeds. `backend/tests/test_phase_two.py` exercises seeded login and safe failures. |
+| Sign-in and protected routes | A signed-out visit to `/reports` opens sign-in. Verify login, refresh, bad credentials, throttling, unavailable service, and expiry in `frontend/src/test/App.test.tsx` and the backend integration suite. Use local Chrome on `http://localhost:5173` to verify the same-origin proxy and Secure cookie. |
+| Sign-out | The header action clears the browser cookie. A replay of the old session returns 401. Verify in the frontend and backend suites and in local Chrome. |
+| Database boundaries and recovery | Validate both migration paths, runtime audit permissions, scoped reads and writes, and pooled connection reset. Run the [backup and restore drill](#backup-and-restore-drill) with synthetic records. |
 
 ---
 
@@ -405,7 +425,7 @@ The production build runs TypeScript project compilation before Vite builds the 
 | Local development documentation | Implemented |
 | Phase 1 completion | Confirmed by the owner on 2026-12-29 |
 
-### Latest verification results
+### Phase 1 verification results
 
 **Backend**
 
@@ -422,6 +442,16 @@ The production build runs TypeScript project compilation before Vite builds the 
 - Vite production build: passed.
 
 The backend test suite currently emits a Starlette/httpx deprecation warning. It does not cause test failures and remains a non-blocking item for review.
+
+### Phase 2 verification results
+
+| Area | Local validation |
+|---|---|
+| Schema and roles | PostgreSQL 17.12 reached Alembic `20261229_02` on a fresh database and the Phase 1 baseline. Repeat upgrades and schema drift checks passed. The runtime role started in Paper Manual with scoped trading and append-only audit access. |
+| Backend and browser application | 34 backend tests, both Ruff checks, 17 frontend tests, ESLint, and the TypeScript and Vite build passed. The frontend asset scan found no seed credentials. |
+| Chrome | Chrome 158 on `http://localhost:5173` verified protected routing, login, Secure cookie attributes, refresh, logout and replay rejection, and distinct unavailable-service feedback. |
+| Recovery | A separate database restored the application data, grants, and policies. Previously restored sessions were revoked. Fresh login, Paper/Live isolation, and audit permissions passed on the restored database. |
+| Acceptance | Awaiting the owner's Phase 2 decision. |
 
 ---
 
@@ -440,24 +470,6 @@ The backend test suite currently emits a Starlette/httpx deprecation warning. It
 11. Run tests and code-quality checks before committing.
 12. Update documentation when implementation or approved requirements change.
 13. Stop for owner review at each phase acceptance gate.
-
----
-
-## Scope restrictions
-
-Phase 1 does not include:
-
-- Binance API integration.
-- Market data collection.
-- Trading strategies or signals.
-- Paper or Live order execution.
-- AI integration.
-- Discord notifications.
-- Automated trading.
-- Authentication or user management.
-- Trading database tables or domain models.
-
-These belong to later phases and must not be implemented ahead of authorization.
 
 ---
 
