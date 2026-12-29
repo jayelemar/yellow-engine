@@ -203,8 +203,12 @@ strategy_versions = Table(
     ),
     Column("version", Integer, nullable=False),
     Column("parameters", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    Column("scanner_strategy", String(32)),
     timestamp(),
     UniqueConstraint("strategy_id", "version"),
+    UniqueConstraint(
+        "scanner_strategy", "version", name="uq_strategy_versions_scanner_version"
+    ),
     CheckConstraint("version > 0", name="positive_version"),
 )
 
@@ -264,6 +268,14 @@ signals = scoped_table(
     operation_mode(),
     Column("state", String(32), nullable=False),
     Column("details", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    Column("evaluation_identity", String(120)),
+    UniqueConstraint(
+        "environment",
+        "instrument_id",
+        "strategy_version_id",
+        "evaluation_identity",
+        name="uq_signals_evaluation_identity",
+    ),
     valid_mode(),
 )
 

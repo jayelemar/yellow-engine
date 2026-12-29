@@ -1,5 +1,6 @@
 import { Activity, CalendarClock, Clock3, ScanSearch, Star } from 'lucide-react'
 
+import { ScannerOpportunities } from '@/components/ScannerOpportunities'
 import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card'
 import { useMarketData, type MarketConnection, type MarketPair } from '@/hooks/use-market-data'
 
@@ -31,7 +32,7 @@ function RelativeTime({ timestamp, now }: { timestamp: string; now: number }) {
 }
 
 export default function MarketScannerPage({ onSessionExpired }: { onSessionExpired: () => void }) {
-  const { data, now, readFailed, snapshotExpired } = useMarketData(onSessionExpired)
+  const { data, now, readFailed, snapshotExpired, gateFailures } = useMarketData(onSessionExpired)
   const connection = data ? (readFailed || snapshotExpired ? 'stale' : data.connection) : readFailed ? 'unavailable' : 'loading'
   const connectionHealthy = connection === 'connected'
   const publishedAt = data?.published_at
@@ -89,6 +90,8 @@ export default function MarketScannerPage({ onSessionExpired }: { onSessionExpir
           </div>
         ) : null}
       </div>
+
+      <ScannerOpportunities onSessionExpired={onSessionExpired} marketGateFailures={gateFailures} />
 
       <Card className="gap-0 pb-0">
         <CardHeader className="pb-4">
