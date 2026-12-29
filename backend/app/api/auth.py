@@ -17,7 +17,7 @@ BROWSER_ORIGIN = f"http://{BROWSER_HOST}"
 LOCAL_HOSTS = {BROWSER_HOST, "127.0.0.1:8000", "localhost:8000"}
 COOKIE_NAME = "__Host-yellow_session"
 COOKIE_OPTIONS = {"secure": True, "httponly": True, "samesite": "strict", "path": "/"}
-MAX_LOGIN_BODY_BYTES = 16 * 1024
+MAX_JSON_BODY_BYTES = 16 * 1024
 STORE_ERRORS = (SQLAlchemyError, PostgresError, OSError)
 router = APIRouter(prefix="/api/auth")
 auth = AuthService(engine)
@@ -72,7 +72,9 @@ async def require_owner(request: Request) -> SessionAccess:
     return access
 
 
-async def read_login_request(request: Request) -> LoginRequest:
+async def read_owner_json[Payload: BaseModel](
+    request: Request, model: type[Payload], *, invalid_detail: str
+) -> Payload:
     try:
         if (
             request.headers.get("content-type", "").split(";", 1)[0].lower()
@@ -81,20 +83,20 @@ async def read_login_request(request: Request) -> LoginRequest:
             raise ValueError
         data = bytearray()
         async for chunk in request.stream():
-            if len(data) + len(chunk) > MAX_LOGIN_BODY_BYTES:
+            if len(data) + len(chunk) > MAX_JSON_BODY_BYTES:
                 raise ValueError
             data.extend(chunk)
-        return LoginRequest.model_validate_json(data)
+        return model.model_validate_json(data)
     except (ValidationError, ValueError, ClientDisconnect):
         await log_denial(request, SecurityReason.INVALID_REQUEST)
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "Invalid sign-in request"
-        ) from None
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, invalid_detail) from None
 
 
 @router.post("/login", dependencies=[Depends(require_browser_origin)], status_code=204)
 async def login(request: Request, response: Response) -> None:
-    credentials = await read_login_request(request)
+    credentials = await read_owner_json(
+        request, LoginRequest, invalid_detail="Invalid sign-in request"
+    )
     try:
         attempt, token = await auth.login(
             credentials.email,

@@ -163,6 +163,27 @@ class AuthService:
     def __init__(self, database: AsyncEngine) -> None:
         self.database = database
 
+    @staticmethod
+    async def lock_active_session(
+        connection: AsyncConnection, token: str | None
+    ) -> SessionAccess | None:
+        return await _get_session(connection, token, lock=True)
+
+    @staticmethod
+    async def record_session_activity(
+        connection: AsyncConnection, token: str | None, owner_id: int
+    ) -> bool:
+        verifier = _verifier(token)
+        if verifier is None:
+            return False
+        touched_owner = await connection.scalar(
+            sessions.update()
+            .where(_active_session(verifier), sessions.c.owner_id == owner_id)
+            .values(last_activity_at=func.clock_timestamp())
+            .returning(sessions.c.owner_id)
+        )
+        return touched_owner is not None
+
     async def login(
         self, email: str, password: str, prior_token: str | None, correlation_id: UUID
     ) -> tuple[Attempt, str | None]:
@@ -228,11 +249,7 @@ class AuthService:
                     reason=SecurityReason.INVALID_SESSION,
                 )
             elif touch:
-                await connection.execute(
-                    sessions.update()
-                    .where(sessions.c.verifier == _verifier(token))
-                    .values(last_activity_at=func.clock_timestamp())
-                )
+                await self.record_session_activity(connection, token, access.owner_id)
                 access = await _get_session(connection, token)
             return access
 

@@ -30,6 +30,35 @@ class SecurityReason(StrEnum):
     INVALID_REQUEST = "invalid_request"
 
 
+async def append_audit(
+    connection: AsyncConnection,
+    action: str,
+    outcome: str,
+    correlation_id: UUID,
+    *,
+    category: str,
+    target: str,
+    actor_id: int | None,
+    details: dict[str, str],
+    environment: str | None = None,
+) -> None:
+    await connection.execute(
+        audit_events.insert()
+        .inline()
+        .values(
+            id=uuid4(),
+            actor_id=actor_id,
+            environment=environment,
+            category=category,
+            action=action,
+            target=target,
+            outcome=outcome,
+            correlation_id=correlation_id,
+            details=details,
+        )
+    )
+
+
 async def audit_security(
     connection: AsyncConnection,
     action: SecurityAction,
@@ -39,19 +68,13 @@ async def audit_security(
     actor_id: int | None = None,
     reason: SecurityReason | None = None,
 ) -> None:
-    await connection.execute(
-        audit_events.insert()
-        .inline()
-        .values(
-            id=uuid4(),
-            actor_id=actor_id,
-            category="security",
-            action=action.value,
-            target="owner_account"
-            if action == SecurityAction.SEED
-            else "owner_session",
-            outcome=outcome.value,
-            correlation_id=correlation_id,
-            details={"reason": reason.value} if reason else {},
-        )
+    await append_audit(
+        connection,
+        action.value,
+        outcome.value,
+        correlation_id,
+        category="security",
+        target="owner_account" if action == SecurityAction.SEED else "owner_session",
+        actor_id=actor_id,
+        details={"reason": reason.value} if reason else {},
     )

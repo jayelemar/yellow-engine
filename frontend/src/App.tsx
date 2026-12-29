@@ -5,10 +5,11 @@ import { useOwnerSession } from '@/hooks/use-owner-session'
 import AppLayout from './components/layout/AppLayout'
 import PlaceholderPage from './pages/PlaceholderPage'
 import SignInPage from './pages/SignInPage'
+import { TradingModeProvider } from './hooks/use-trading-mode'
 
 function App() {
   const location = useLocation()
-  const { state, checkSession, signOut, logoutPending, logoutFailed } = useOwnerSession()
+  const { state, checkSession, recheckExpiredSession, signOut, logoutPending, logoutFailed } = useOwnerSession()
   const onLoginPage = location.pathname === '/login'
 
   if (state.kind === 'checking') {
@@ -40,6 +41,7 @@ function App() {
   }
 
   return (
+    <TradingModeProvider onSessionExpired={recheckExpiredSession}>
     <Routes>
       <Route element={<AppLayout onSignOut={signOut} signingOut={logoutPending} />}>
         <Route index element={<Navigate to="/dashboard" replace />} />
@@ -89,7 +91,8 @@ function App() {
           element={
             <PlaceholderPage
               title="Settings"
-              description="Manage application preferences and configuration."
+              description="Choose the trading environment and manage Paper automation."
+              settings
             />
           }
         />
@@ -97,6 +100,7 @@ function App() {
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Route>
     </Routes>
+    </TradingModeProvider>
   )
 }
 
