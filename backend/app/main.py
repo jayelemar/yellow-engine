@@ -6,6 +6,7 @@ import structlog
 from app.api.auth import log_denial, prepare_request
 from app.api.auth import router as auth_router
 from app.api.health import router as health_router
+from app.api.market_data import router as market_data_router
 from app.api.trading_modes import initialize_trading_mode
 from app.api.trading_modes import router as trading_mode_router
 from app.core.config import settings
@@ -68,3 +69,4 @@ async def local_boundary(
 app.include_router(health_router)
 app.include_router(auth_router)
 app.include_router(trading_mode_router)
+app.include_router(market_data_router)

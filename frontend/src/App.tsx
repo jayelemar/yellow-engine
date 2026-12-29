@@ -3,6 +3,7 @@ import { Navigate, Route, Routes, useLocation } from 'react-router'
 import { Button } from '@/components/ui/button'
 import { useOwnerSession } from '@/hooks/use-owner-session'
 import AppLayout from './components/layout/AppLayout'
+import MarketScannerPage from './pages/MarketScannerPage'
 import PlaceholderPage from './pages/PlaceholderPage'
 import SignInPage from './pages/SignInPage'
 import { TradingModeProvider } from './hooks/use-trading-mode'
@@ -58,12 +59,7 @@ function App() {
 
         <Route
           path="scanner"
-          element={
-            <PlaceholderPage
-              title="Market Scanner"
-              description="Explore market opportunities and instrument data."
-            />
-          }
+          element={<MarketScannerPage onSessionExpired={recheckExpiredSession} />}
         />
 
         <Route
