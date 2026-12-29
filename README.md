@@ -2,7 +2,7 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Project status:** Phase 1 — Project foundation and local development environment (final review).
+**Phase 1 is complete.** Phase 2 is awaiting owner authorization.
 
 The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README documents how to work with the current implementation; it does not replace the project plan.
 
@@ -402,8 +402,8 @@ The production build runs TypeScript project compilation before Vite builds the 
 | Frontend navigation shell | Implemented |
 | Frontend placeholder pages | Implemented |
 | Frontend automated tests | Implemented |
-| Local development documentation | Implemented; final review pending |
-| Phase 1 acceptance gate | Pending owner review |
+| Local development documentation | Implemented |
+| Phase 1 completion | Confirmed by the owner on 2026-12-29 |
 
 ### Latest verification results
 
