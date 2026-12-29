@@ -34,13 +34,19 @@ async def read_trading_settings(connection: AsyncConnection) -> TradingSettings:
     return TradingSettings(Environment(environment), OperationMode(mode))
 
 
+async def set_trading_environment(
+    connection: AsyncConnection, environment: Environment
+) -> None:
+    await connection.execute(
+        text("SELECT set_config('yellow.environment', :environment, true)"),
+        {"environment": Environment(environment).value},
+    )
+
+
 @asynccontextmanager
 async def trading_transaction(
     engine: AsyncEngine, environment: Environment
 ) -> AsyncIterator[AsyncConnection]:
     async with engine.begin() as connection:
-        await connection.execute(
-            text("SELECT set_config('yellow.environment', :environment, true)"),
-            {"environment": Environment(environment).value},
-        )
+        await set_trading_environment(connection, environment)
         yield connection

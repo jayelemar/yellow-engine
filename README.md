@@ -2,7 +2,7 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 1 is complete.** Phase 2 owner acceptance is pending.
+**Phase 2 is complete.** Phase 3 is awaiting owner acceptance.
 
 The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
 
@@ -215,11 +215,38 @@ Open [http://localhost:5173](http://localhost:5173) in Chrome and sign in with t
 seeded owner credentials. The browser forwards auth requests through the Vite
 `/api` proxy. Use **Sign out** in the workspace header to revoke the session. Sign
 in again after 30 minutes without authenticated activity or after 12 hours
-total. A passive status check does not reset the idle timer. After five failed
-attempts in 15 minutes, wait for the 15-minute lock to expire.
+total. A successful trading mode change resets the idle timer. Passive status
+checks leave it running. After five failed attempts in 15 minutes, wait for the
+15-minute lock to expire.
 
 The API exposes liveness at `http://127.0.0.1:8000/health` and database readiness
 at `http://127.0.0.1:8000/ready`. The worker runs separately.
+
+### Trading settings
+
+Open **Settings** to change the trading environment or operation mode. The
+workspace header shows the server-confirmed state on every signed-in page. An
+explicit **LIVE** warning stays visible whenever Live is selected.
+
+- A new installation starts in **Paper Manual**. Restarting FastAPI keeps the
+  saved environment and resets the operation mode to Manual. Refreshing the
+  browser reloads the current server state.
+- FastAPI waits up to two seconds for the startup reset before serving health
+  and readiness probes. Trading mode stays unavailable during reset cleanup.
+  Mode requests can retry initialization after cleanup finishes.
+- To switch environments, confirm the destination shown in Settings. Each
+  switch lands in Manual and requires both environments to have no open
+  positions or pending orders and to pass local reconciliation.
+- To enable Paper Automated, confirm the change. Switching operation modes
+  preserves existing positions and orders. Unknown or unresolved order status
+  blocks the change until reconciled.
+- **Live Automated** stays locked through Phase 11. Phase 3 checks local
+  records only. Exchange reconciliation and order execution arrive in later
+  phases.
+
+If trading settings are unavailable, check PostgreSQL and the backend logs, then
+retry in Settings. Verify the reported environment and mode before confirming
+another change. A stale confirmation requires reviewing the current state first.
 
 ## Database migrations
 
@@ -231,6 +258,11 @@ and worker startup leave schema changes to Alembic.
 
 Phase 2 adds its schema to a fresh database or the Phase 1 baseline, which has no
 application revisions to stamp or backfill. Provision roles before upgrading.
+Phase 3 revision `20261229_03` grants the runtime role updates to `environment`,
+`operation_mode`, and `updated_at` on the existing settings row. It requires no
+backfill and leaves order, position, and audit records as stored. For recovery
+from a failed local upgrade on a database with data, verify the current Alembic
+revision and use a verified backup or a forward repair.
 If a local unpublished revision fails, correct it and retry on disposable data.
 For data you need to keep, use a verified backup or an approved forward repair.
 
@@ -238,7 +270,7 @@ For data you need to keep, use a verified backup or an approved forward repair.
 
 The local OS operator and PostgreSQL administrator are trusted. Untrusted
 websites, malformed requests, and visitors without a valid session are outside
-the owner boundary. The API checks the browser Host and Origin on auth writes
+the owner boundary. The API checks the browser Host and Origin on auth and mode writes
 and authenticates session requests on the server. It stores only password
 hashes and session token verifiers. The browser keeps the session token in a
 host-only, Secure, HttpOnly, SameSite=Strict cookie. Keep both servers on
@@ -248,8 +280,8 @@ can access or change the local data.
 | Principal | Authorized access |
 |---|---|
 | Visitor | Health and readiness probes, and login from the documented browser origin |
-| Owner with a valid session | Protected workspace, passive session status, and server-side sign-out |
-| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, access trading rows only in an explicit Paper or Live transaction, append global security or environment-scoped audit events |
+| Owner with a valid session | Protected workspace, passive session status, confirmed trading mode changes, and server-side sign-out |
+| API and worker as `yellow_runtime` | Read the owner and shared definitions, manage session and throttle records within column grants, update environment and mode settings, access trading rows only in an explicit Paper or Live transaction, append global security or environment-scoped audit events |
 | `yellow_migration` | Own application schema and objects, seed the owner, apply migrations, and restore application data |
 | Local PostgreSQL administrator | Provision logins, own the database, inspect audit history, and perform backup and recovery |
 
@@ -257,6 +289,10 @@ New installations start in Paper Manual. The configured environment and
 operation mode are stored separately. Scoped links carry their environment.
 Runtime transactions without a selected environment have no access to trading
 rows. The runtime cannot read, edit, delete, or truncate audit history.
+
+An administrator investigating an unexpected mode change can query
+`audit_events` for `category = 'mode'`. The records show the previous and
+requested state, the outcome, the actor when available, and a correlation ID.
 
 ### Authentication incident response
 
@@ -451,7 +487,19 @@ The backend test suite currently emits a Starlette/httpx deprecation warning. It
 | Backend and browser application | 34 backend tests, both Ruff checks, 17 frontend tests, ESLint, and the TypeScript and Vite build passed. The frontend asset scan found no seed credentials. |
 | Chrome | Chrome 158 on `http://localhost:5173` verified protected routing, login, Secure cookie attributes, refresh, logout and replay rejection, and distinct unavailable-service feedback. |
 | Recovery | A separate database restored the application data, grants, and policies. Previously restored sessions were revoked. Fresh login, Paper/Live isolation, and audit permissions passed on the restored database. |
-| Acceptance | Awaiting the owner's Phase 2 decision. |
+| Acceptance | Accepted and merged into `development` in PR #3 at `afe376c`. |
+
+### Phase 3 verification map
+
+Run the backend and frontend suites in their respective directories. The database
+scenarios require a migrated, disposable local PostgreSQL instance with the
+documented runtime and migration roles and synthetic data.
+
+| Entry point | Expected result | Verification |
+|---|---|---|
+| Settings and the shared workspace header | A successful change updates both views. Canceling, stale state, and denied changes preserve or refresh the server-confirmed state. Every authenticated Live page displays `LIVE`. | `rtk pnpm test` and the local Chrome workflow |
+| Authenticated trading-mode API and FastAPI startup | The server enforces allowed transitions, rejects unauthorized or cross-origin changes, and restores Manual on restart. The runtime app rejects Live Automated and isolated tests verify its guard. | `rtk pytest -v` against the disposable PostgreSQL target |
+| Phase 2 database upgrade | Revision `20261229_03` grants only the required settings updates and keeps RLS and append-only audit permissions in effect. | `rtk proxy alembic upgrade head`, `rtk proxy alembic current`, and `rtk proxy alembic check` |
 
 ---
 

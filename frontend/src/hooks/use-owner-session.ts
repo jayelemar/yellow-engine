@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { authRequest } from '@/lib/auth'
 
 type SessionState =
-  | { kind: 'checking' }
+  | { kind: 'checking'; expired?: boolean }
   | { kind: 'signed-out'; expired: boolean }
   | { kind: 'signed-in'; expiresIn: number }
   | { kind: 'unavailable' }
@@ -17,6 +17,7 @@ export function useOwnerSession() {
   useEffect(() => {
     if (state.kind !== 'checking' && state.kind !== 'signed-in') return
 
+    const expired = state.kind === 'signed-in' || state.expired === true
     const controller = new AbortController()
     sessionCheck.current = controller
     let timer: number | undefined
@@ -31,7 +32,7 @@ export function useOwnerSession() {
         })
         if (controller.signal.aborted) return
         if (response.status === 401) {
-          setState({ kind: 'signed-out', expired: state.kind === 'signed-in' })
+          setState({ kind: 'signed-out', expired })
           return
         }
         if (!response.ok) throw new Error('Session status unavailable')
@@ -57,9 +58,14 @@ export function useOwnerSession() {
     }
   }, [state])
 
-  function checkSession() {
+  const checkSession = useCallback(() => {
     setState({ kind: 'checking' })
-  }
+  }, [])
+
+  const recheckExpiredSession = useCallback(() => {
+    sessionCheck.current?.abort()
+    setState(current => current.kind === 'signed-in' ? { kind: 'checking', expired: true } : current)
+  }, [])
 
   async function signOut() {
     sessionCheck.current?.abort()
@@ -77,5 +83,5 @@ export function useOwnerSession() {
     }
   }
 
-  return { state, checkSession, signOut, logoutPending, logoutFailed }
+  return { state, checkSession, recheckExpiredSession, signOut, logoutPending, logoutFailed }
 }

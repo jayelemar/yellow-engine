@@ -1,6 +1,7 @@
 
 import { useLocation, NavLink, Outlet } from 'react-router'
 import { Button } from '@/components/ui/button'
+import { useTradingMode } from '@/hooks/use-trading-mode'
 import {
   Activity,
   BookOpen,
@@ -42,6 +43,7 @@ export default function AppLayout({
   signingOut: boolean
 }) {
   const location = useLocation()
+  const { mode, available, loading } = useTradingMode()
 
   return (
     <SidebarProvider defaultOpen>
@@ -102,18 +104,19 @@ export default function AppLayout({
       </Sidebar>
 
       <SidebarInset>
-        <header className="flex h-14 shrink-0 items-center gap-3 border-b px-4">
+        <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-3 border-b px-4 py-2">
           <SidebarTrigger />
 
-          <div className="h-4 w-px bg-border" />
+          <div className="hidden h-4 w-px bg-border md:block" />
 
-          <span className="text-sm font-medium text-muted-foreground">
+          <span className="hidden text-sm font-medium text-muted-foreground md:inline">
             Personal Trading Workspace
           </span>
 
-          <div className="ml-auto flex shrink-0 items-center gap-2">
-            <span className="hidden rounded-md border bg-muted px-2.5 py-1 text-xs font-medium tracking-wide text-muted-foreground sm:inline">
-              LOCAL
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {mode?.environment === 'live' ? <span role="status" className="rounded-md border border-red-700 bg-red-700 px-2.5 py-1 text-xs font-bold tracking-wide text-white">LIVE</span> : null}
+            <span data-testid="trading-mode-status" className={`rounded-md border px-2.5 py-1 text-xs font-medium tracking-wide ${mode?.environment === 'live' ? 'border-red-300 bg-red-50 text-red-900 dark:bg-red-950/40 dark:text-red-100' : 'bg-muted text-muted-foreground'}`}>
+              {mode ? `${mode.environment === 'live' ? 'Live' : 'Paper'} · ${mode.operation_mode === 'manual' ? 'Manual' : 'Automated'}${available ? '' : ' (last known)'}` : loading ? 'Mode loading' : 'Mode unavailable'}
             </span>
             <Button variant="outline" size="sm" onClick={onSignOut} disabled={signingOut}>
               {signingOut ? 'Signing out…' : 'Sign out'}
