@@ -468,7 +468,7 @@ async def test_protection_recovery_is_durable_and_acknowledgment_checks_original
     adjusted_equity = D(900)
 
     async def reconciled(_db, _mode, _policy, _revision, now):
-        return account_at(now, adjusted_equity=adjusted_equity)
+        return account_at(now, adjusted_equity=adjusted_equity), {}, True
 
     monkeypatch.setattr(risk_store, "configured_account", reconciled)
     assert (await login(client)).status_code == 204
@@ -518,11 +518,12 @@ async def test_policy_edit_keeps_breach_first_seen_under_prior_policy(
     breached = False
 
     async def reconciled(_db, _mode, _policy, _revision, now):
-        return (
+        account = (
             account_at(now, daily_net="-20", weekly_net="-50", adjusted_equity="900")
             if breached
             else account_at(now)
         )
+        return account, {}, True
 
     monkeypatch.setattr(risk_store, "configured_account", reconciled)
     assert (await login(client)).status_code == 204

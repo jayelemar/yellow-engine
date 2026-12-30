@@ -5,7 +5,7 @@ from enum import StrEnum
 from typing import Literal
 
 from app.core.market_constants import MarketSettings
-from app.services.market_rules import BASIS_POINTS
+from app.services.market_rules import BASIS_POINTS, sufficient_liquidity
 from app.services.strategy_indicators import ANALYSIS_CONTEXT, IndicatorWindow
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -437,12 +437,8 @@ WEIGHTS = {
 
 
 def book_passes(quote: Quote, settings: MarketSettings) -> bool:
-    return (
-        quote.spread_bps is not None
-        and 0 <= quote.spread_bps <= settings.max_spread_bps
-        and quote.bid_depth is not None
-        and quote.ask_depth is not None
-        and min(quote.bid_depth, quote.ask_depth) >= settings.min_depth
+    return sufficient_liquidity(
+        quote.spread_bps, quote.bid_depth, quote.ask_depth, settings
     )
 
 

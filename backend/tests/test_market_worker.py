@@ -3,6 +3,7 @@ from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from app.core.market_constants import MarketSettings
@@ -220,6 +221,32 @@ def warm_pair(*, checkpoint: int | None = None) -> LivePair:
     )
 
 
+async def test_book_recovery_keeps_contiguous_crossings_and_drops_failed_sync():
+    client = HistoryClient()
+    client.book_released.set()
+    pair = warm_pair()
+    feed = feed_for(pair, client, History())
+    feed.accept_event(depth_event(100, 100, NOW))
+    feed.accept_event(
+        {
+            **depth_event(101, 101, NOW),
+            "b": [["5000", "0"], ["4900", "2"]],
+        }
+    )
+    feed.accept_event(depth_event(102, 102, NOW + timedelta(milliseconds=100)))
+    await feed.repair_book(pair)
+    assert [(point.sequence, point.bid) for point in pair.executable_bids] == [
+        (101, Decimal(4900)),
+        (102, Decimal(5000)),
+    ]
+    invalid = warm_pair()
+    feed = feed_for(invalid, client, History())
+    feed.accept_event(depth_event(100, 101, NOW))
+    feed.accept_event(depth_event(103, 103, NOW))
+    await feed.repair_book(invalid)
+    assert invalid.book is None and not invalid.executable_bids
+
+
 async def test_buffered_depth_recovery_uses_advancing_events_and_invalidates_on_gap():
     client = HistoryClient()
     pair = warm_pair()
@@ -349,6 +376,7 @@ async def test_disconnect_clears_connection_and_new_feed_requires_snapshot(monke
         raise TimeoutError
 
     monkeypatch.setattr(worker, "follow_feed", consume_feed)
+    monkeypatch.setattr(worker, "paper_instruments", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         market_worker, "asyncio", SimpleNamespace(wait_for=finish_backoff)
     )
@@ -676,7 +704,15 @@ async def test_live_trade_flush_keeps_arrivals_during_in_flight_write(monkeypatc
 
     class StatusStorage(History):
         async def save_status(
-            self, connection, now, pairs, observations, trades=None, *, evaluate=None
+            self,
+            connection,
+            now,
+            pairs,
+            observations,
+            trades=None,
+            *,
+            evaluate=None,
+            still_connected=None,
         ):
             assert connection == "connected"
             assert now == NOW
@@ -704,6 +740,7 @@ async def test_live_trade_flush_keeps_arrivals_during_in_flight_write(monkeypatc
     worker = MarketWorker(client, feed.settings, clock=lambda: NOW)
     worker.feed = feed
     worker.lineup_day = NOW.date()
+    monkeypatch.setattr(worker, "execute_paper", AsyncMock())
 
     async def sleep(seconds):
         if len(writes) == 2:

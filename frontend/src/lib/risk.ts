@@ -22,6 +22,7 @@ export interface RiskPolicy {
   reserve: string
   fee_bps: string
   slippage_bps: string
+  paper_extensions?: boolean
   daily_cap: string | null
   weekly_cap: string | null
   max_drawdown: string | null

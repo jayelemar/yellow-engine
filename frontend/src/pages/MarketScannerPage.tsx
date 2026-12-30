@@ -1,6 +1,7 @@
 import { Activity, CalendarClock, Clock3, ScanSearch, Star } from 'lucide-react'
 
 import { ScannerOpportunities } from '@/components/ScannerOpportunities'
+import { PaperPanel } from '@/components/PaperPanel'
 import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card'
 import { useMarketData, type MarketConnection, type MarketPair } from '@/hooks/use-market-data'
 
@@ -92,6 +93,7 @@ export default function MarketScannerPage({ onSessionExpired }: { onSessionExpir
       </div>
 
       <ScannerOpportunities onSessionExpired={onSessionExpired} marketGateFailures={gateFailures} />
+      <PaperPanel view="approvals" onSessionExpired={onSessionExpired} />
 
       <Card className="gap-0 pb-0">
         <CardHeader className="pb-4">

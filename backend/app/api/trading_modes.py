@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, StrictBool
 
 router = APIRouter(prefix="/api/trading-mode")
-mode_service = TradingModeService(engine)
+mode_service = TradingModeService(engine, require_paper_api_lease=True)
 logger = structlog.get_logger(__name__)
 STATE_ERRORS = (*STORE_ERRORS, ValueError)
 MODE_ERRORS = {
@@ -37,6 +37,10 @@ MODE_ERRORS = {
     Denial.PASSWORD_INVALID: (403, "Password verification failed."),
     Denial.PASSWORD_THROTTLED: (429, "Try again later."),
     Denial.INVALID_SESSION: (401, "Sign-in required"),
+    Denial.PAPER_AUTOMATION_UNAVAILABLE: (
+        409,
+        "Wait for Paper startup to finish before enabling automation.",
+    ),
     Denial.UNRESOLVED: (409, "Order reconciliation could not be completed."),
     Denial.OPEN_POSITIONS: (
         409,

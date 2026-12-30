@@ -1,6 +1,6 @@
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -15,6 +15,7 @@ from app.services.market_rules import (
     VOLUME_DAYS,
     Book,
     BookGap,
+    BookMeasures,
     Candle,
     Instrument,
     average_daily_quote_volume,
@@ -30,12 +31,51 @@ from app.services.market_store import (
     epoch_ms,
     utc_from_ms,
 )
+from app.services.paper_execution import BidObservation, BookSnapshot
 from app.services.risk_filters import (
     EntryIntent,
     Reference,
     SpotRules,
     parse_spot_rules,
 )
+
+
+def execution_snapshot(
+    book: Book,
+    at: datetime,
+    settings: MarketSettings,
+    measures: BookMeasures | None = None,
+) -> BookSnapshot | None:
+    measured = measures or book.measure(settings)
+    if book.executable_bid() is None and measured.bid_depth != 0:
+        return None
+    bids, asks = book.executable_levels(20)
+    return BookSnapshot(
+        sequence=book.last_update_id,
+        observed_at=at,
+        bids=bids,
+        asks=asks,
+        bid_depth=measured.bid_depth
+        if (
+            measured.bid_window_complete
+            or (
+                measured.bid_depth is not None
+                and measured.bid_depth >= settings.min_depth
+            )
+        )
+        else None,
+        ask_depth=measured.ask_depth
+        if (
+            measured.ask_window_complete
+            or (
+                measured.ask_depth is not None
+                and measured.ask_depth >= settings.min_depth
+            )
+        )
+        else None,
+        spread_bps=measured.spread_bps,
+    )
+
 
 LIVE_INTERVALS = ("1m", "5m", "15m", "1h", "4h")
 BAR_GRACE_MS = 5_000
@@ -114,6 +154,23 @@ class LivePair:
     pending_trade: Trade | None = None
     dirty_trades: dict[datetime, Trade] = field(default_factory=dict)
     last_observation: datetime | None = None
+    executable_bids: deque[BidObservation] = field(
+        default_factory=lambda: deque(maxlen=512)
+    )
+
+    def observe_executable_bid(self, settings: MarketSettings) -> None:
+        if self.book is None or self.book_at is None:
+            return
+        snapshot = execution_snapshot(self.book, self.book_at, settings)
+        if snapshot is not None and snapshot.bid is not None:
+            self.executable_bids.append(
+                BidObservation(
+                    sequence=snapshot.sequence,
+                    at=self.book_at,
+                    bid=snapshot.bid,
+                    book=snapshot,
+                )
+            )
 
     def accept_trade(self, trade: Trade, *, record_observation: bool = True) -> None:
         if self.checkpoint is not None:
@@ -142,11 +199,14 @@ class LivePair:
         ):
             self.pending_trade = None
 
-    def accept_depth(self, payload: dict, event_time: datetime) -> None:
+    def accept_depth(
+        self, payload: dict, event_time: datetime, settings: MarketSettings
+    ) -> None:
         if self.book is not None:
             try:
                 if self.book.apply(payload):
                     self.book_at = max(self.book_at or event_time, event_time)
+                    self.observe_executable_bid(settings)
                 return
             except BookGap:
                 self.book = None
@@ -276,7 +336,7 @@ class MarketFeed:
         if occurred > self.clock() + timedelta(seconds=5):
             raise ValueError("Market event has a future timestamp")
         if event == "depthUpdate":
-            pair.accept_depth(payload, occurred)
+            pair.accept_depth(payload, occurred, self.settings)
         elif event == "24hrTicker":
             price = Decimal(payload["c"])
             if not price.is_finite() or price <= 0:
@@ -499,9 +559,28 @@ class MarketFeed:
         raw = await self.client.depth(pair.instrument.symbol, limit=pair.book_limit)
         if pair.depth_overflows != overflows:
             return
+        recovered_bids: list[BidObservation] = []
+
+        def remember(book: Book, event: Mapping[str, object]) -> None:
+            timestamp = event["E"]
+            if isinstance(timestamp, int):
+                at = utc_from_ms(timestamp)
+                if recovered_bids:
+                    at = max(at, recovered_bids[-1].at)
+                snapshot = execution_snapshot(book, at, self.settings)
+                if snapshot is not None and snapshot.bid is not None:
+                    recovered_bids.append(
+                        BidObservation(
+                            sequence=snapshot.sequence,
+                            at=at,
+                            bid=snapshot.bid,
+                            book=snapshot,
+                        )
+                    )
+
         try:
             pair.book = Book.from_buffered_snapshot(
-                raw, pair.depth_events, depth_limit=pair.book_limit
+                raw, pair.depth_events, depth_limit=pair.book_limit, on_update=remember
             )
         except BookGap:
             return
@@ -512,6 +591,7 @@ class MarketFeed:
                 if int(event["u"]) == pair.book.last_update_id
             )
             pair.book_at = utc_from_ms(int(last["E"]))
+            pair.executable_bids.extend(recovered_bids)
         pair.last_snapshot_at = now
         pair.depth_events.clear()
 

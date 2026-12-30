@@ -39,6 +39,8 @@ async def scanner_db(seeded, monkeypatch):
         await db.execute(
             text(
                 "TRUNCATE signals, trade_plans, orders, fills, positions, risk_events, "
+                "paper_approvals, paper_positions, paper_journal, paper_wallet, "
+                "paper_fill_allocations, "
                 "market_universes, "
                 "market_worker_status, market_pair_status, market_candle_progress, "
                 "market_observations, market_candles"

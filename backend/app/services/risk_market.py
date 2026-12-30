@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal, localcontext
 from statistics import median
 
+from app.services.paper_execution import BookSnapshot
 from app.services.risk_engine import RISK_CONTEXT, MarketMetric, MarketRisk, Regime
 from app.services.risk_filters import SpotRules
 from pydantic import AwareDatetime, BaseModel
@@ -24,6 +25,8 @@ class PairEvidence(BaseModel):
     ask: Decimal | None
     rules: SpotRules | None
     below_depth_floor: bool | None = None
+    execution_book: BookSnapshot | None = None
+    writer_tenure: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

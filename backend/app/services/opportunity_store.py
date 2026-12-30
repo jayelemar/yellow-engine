@@ -30,6 +30,7 @@ from app.services.market_store import (
 )
 from app.services.risk_engine import (
     RISK_CONTEXT,
+    ZERO,
     Proposal,
     assess_protection,
     entry_reasons,
@@ -331,12 +332,17 @@ def assess_proposal(
     now: datetime,
 ) -> RiskDecision:
     plan = evidence.decision.plan
+    account = status.account
+    if account is not None and status.environment == Environment.PAPER:
+        account = account.model_copy(
+            update={"symbol_exposure": status.paper_exposure.get(symbol, ZERO)}
+        )
     return evaluate_entry(
         now,
         status.environment,
         status.policy,
         status.policy_revision,
-        status.account,
+        account,
         status.market,
         status.protection,
         Proposal(

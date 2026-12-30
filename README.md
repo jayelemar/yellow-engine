@@ -2,7 +2,9 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 6 is complete and accepted.** The [entry risk reference](docs/entry-risk.md) covers independent proposal assessment, sizing, market safety, and verification. Phase 7 adds simulated Paper execution.
+**Phase 7 is ready for owner acceptance.** The previous accepted milestone is Phase 6, documented in the [entry risk reference](docs/entry-risk.md).
+
+The [Paper execution reference](docs/paper-execution.md) covers Paper Manual approvals, Paper Automated entries, automatic exits, capital adjustments, the journal, and historical replay.
 
 The [Phase 5 strategy scanner reference](docs/strategy-scanner.md) covers the strategy formulas and indicative trade plans.
 

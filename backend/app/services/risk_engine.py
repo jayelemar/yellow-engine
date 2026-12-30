@@ -51,6 +51,7 @@ class Policy(RiskModel):
     reserve: Annotated[D, Field(ge=0, lt=1, max_digits=8, decimal_places=8)] = D("0.20")
     fee_bps: FeeBps = D(10)
     slippage_bps: FeeBps = D(5)
+    paper_extensions: bool = True
     daily_cap: PositiveAmount | None = None
     weekly_cap: PositiveAmount | None = None
     max_drawdown: PositiveFraction | None = None
@@ -487,6 +488,8 @@ def evaluate_entry(
     rules: SpotRules | None,
 ) -> Decision:
     reasons = list(entry_reasons(now, environment, policy, account, market, protection))
+    if proposal.intent == EntryIntent.MARKET_SELL:
+        reasons.append(Reason(code="exchange_intent_unavailable"))
     if not proposal.ready or now >= proposal.expires_at:
         reasons.append(Reason(code="proposal_not_current"))
     if (

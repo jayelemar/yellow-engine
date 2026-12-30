@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, useLocation } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -56,6 +56,108 @@ describe('Application routing', () => {
     await user.click(await screen.findByRole('link', { name: 'Market Scanner' }))
     expect(await screen.findByRole('heading', { name: 'Market Scanner' })).toBeVisible()
     expect(screen.getByRole('link', { name: 'Market Scanner' })).toHaveAttribute('data-active')
+  })
+
+  it('updates the Paper portfolio total and target distance with the current mark', async () => {
+    const at = new Date().toISOString()
+    let moved = false
+    let currentFx = true
+    let currentMark = true
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input) === '/api/trading-mode') return tradingMode()
+      if (String(input) === '/api/paper') return Response.json({
+        environment: 'paper', mode_revision: 'r1', server_time: at, approvals: [], journal: [],
+        wallet: {
+          free: '394.9889666733', reserved: '0', fees: '0.6044', net_realized: '0', reconciled: true,
+          holdings_value_usdt: currentMark ? (moved ? '609.957123' : '603.982423') : null,
+          estimated_total_usdt: currentMark ? (moved ? '1004.9460896733' : '998.9713896733') : null,
+          estimated_total_php: currentFx && currentMark ? (moved ? '58286.87' : '57940.34') : null,
+          estimated_net_pnl_usdt: currentMark ? (moved ? '4.03' : '-1.93') : null,
+          estimated_net_pnl_php: currentFx && currentMark ? (moved ? '233.74' : '-111.94') : null,
+        },
+        positions: [{
+          id: '1',
+          mark_value_usdt: currentMark ? (moved ? '609.957123' : '603.982423') : null,
+          net_unrealized: currentMark ? '-1.93' : null,
+          position: { symbol: 'ETHUSDT', quantity: '5.9747', average_entry: '101.161', stop: '99.748',
+            target: '104.481', mark: moved ? '102.09' : '101.09', mark_at: at, dust: null, health: null, extended: false },
+        }],
+      })
+      return session()
+    })
+    const user = userEvent.setup()
+    renderApp('/dashboard')
+    const value = await screen.findByRole('region', { name: 'Estimated total value' })
+    expect(within(value).getByText('₱57,940.34')).toBeVisible()
+    expect(within(value).getByText('Estimated net P/L').nextElementSibling).toHaveTextContent('-₱111.94')
+    expect(within(value).getByText('ETHUSDT · To take-profit')).toBeVisible()
+    expect(within(value).getByText('3.35% rise needed')).toBeVisible()
+    expect(screen.getByText('Current position value').nextElementSibling).toHaveTextContent('603.98 USDT')
+    await user.click(within(value).getByRole('button', { name: 'USD' }))
+    expect(within(value).getByText('$998.97')).toBeVisible()
+    expect(within(value).getByText('Estimated net P/L').nextElementSibling).toHaveTextContent('-$1.93')
+    expect(within(value).queryByRole('img', { name: /Estimated value (rose|fell)/ })).toBeNull()
+
+    moved = true
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(await within(value).findByText('$1,004.95')).toBeVisible()
+    expect(within(value).getByText('Estimated net P/L').nextElementSibling).toHaveTextContent('+$4.03')
+    expect(within(value).getByRole('img', { name: 'Estimated value rose' })).toBeVisible()
+    expect(within(value).getByText('2.34% rise needed')).toBeVisible()
+    await user.click(within(value).getByRole('button', { name: 'PHP' }))
+    expect(within(value).getByText('₱58,286.87')).toBeVisible()
+    expect(within(value).getByText('Estimated net P/L').nextElementSibling).toHaveTextContent('+₱233.74')
+
+    currentFx = false
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(await within(value).findByText('A current PHP/USDT quote is needed for the peso estimate.')).toBeVisible()
+    await user.click(within(value).getByRole('button', { name: 'USD' }))
+    expect(within(value).getByText('$1,004.95')).toBeVisible()
+
+    moved = false
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(await within(value).findByText('$998.97')).toBeVisible()
+    expect(within(value).getByRole('img', { name: 'Estimated value fell' })).toBeVisible()
+
+    currentMark = false
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(await within(value).findByText('Waiting for a current mark')).toBeVisible()
+    expect(within(value).getByText('Estimated net P/L').nextElementSibling).toHaveTextContent('Unavailable')
+    expect(within(value).queryByRole('img', { name: /Estimated value (rose|fell)/ })).toBeNull()
+  })
+
+  it('keeps a Paper approval available when an execution is rolled back', async () => {
+    const serverTime = Date.now()
+    let posts = 0
+    fetchMock.mockImplementation(async (input, options) => {
+      const path = String(input)
+      if (path === '/api/trading-mode') return tradingMode()
+      if (path === '/api/paper') return Response.json({
+        environment: 'paper', mode_revision: 'r1', server_time: new Date(serverTime).toISOString(),
+        wallet: null, positions: [], journal: [],
+        approvals: [{
+          signal_id: '1', symbol: 'BTCUSDT', strategy: 'breakout', revision: 1,
+          expires_at: new Date(serverTime + 60_000).toISOString(),
+          terms: { quantity: '2', max_spend: '40', limit: '20', stop: '18', target: '25', fee_bps: '10', slippage_bps: '5', reasons: [] },
+        }],
+      })
+      if (path === '/api/paper/approval' && options?.method === 'POST') {
+        expect(JSON.parse(String(options.body)).expected_revision).toBe(1)
+        return ++posts === 1 ? new Response(null, { status: 503 }) : Response.json({ status: 'processed' })
+      }
+      return session()
+    })
+    const user = userEvent.setup()
+    renderApp('/scanner')
+    const approve = await screen.findByRole('button', { name: 'Approve simulated buy for BTCUSDT' })
+    expect(screen.getByText('10 bps')).toBeVisible()
+    expect(screen.getByText('5 bps')).toBeVisible()
+    await user.click(approve)
+    expect(await screen.findByText(/The response could not be confirmed/)).toBeVisible()
+    expect(approve).toBeEnabled()
+    await user.click(approve)
+    expect(await screen.findByText(/Approval processed/)).toBeVisible()
+    expect(posts).toBe(2)
   })
 
   it('shows server mode in the shared shell on routes and keeps the Live warning persistent', async () => {
@@ -451,7 +553,7 @@ describe('Owner session', () => {
       return new Promise((resolve) => { finishSessionCheck = resolve })
     })
     const user = userEvent.setup()
-    renderApp('/reports')
+    await act(async () => { renderApp('/reports') })
     await screen.findByRole('heading', { name: 'Reports' })
     await act(async () => window.dispatchEvent(new Event('focus')))
     expect(sessionSignal?.aborted).toBe(false)
@@ -476,7 +578,7 @@ describe('Owner session', () => {
       sessionRequests += 1
       return Promise.resolve(sessionRequests === 1 ? session() : new Response(null, { status: 401 }))
     })
-    renderApp('/reports')
+    await act(async () => { renderApp('/reports') })
     await screen.findByRole('heading', { name: 'Reports' })
     await act(async () => window.dispatchEvent(new Event('focus')))
     expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeVisible()
