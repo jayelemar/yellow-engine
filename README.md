@@ -6,7 +6,7 @@ A local-first, single-owner Binance Spot trading application. The initial releas
 
 The [Phase 5 strategy scanner reference](docs/strategy-scanner.md) covers the strategy formulas and indicative trade plans.
 
-The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
+The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-30_v5.md`](PLAN_2026-12-30_v5.md). This README covers local setup, verification, and recovery.
 
 ---
 
@@ -98,7 +98,7 @@ binance-app/
 ├── .env.example
 ├── .gitignore
 ├── compose.yaml
-├── PLAN_2026-12-28_v4.md
+├── PLAN_2026-12-30_v5.md
 └── README.md
 ```
 
@@ -551,7 +551,7 @@ documented runtime and migration roles and synthetic data.
 
 ## Development rules
 
-1. Read `PLAN_2026-12-28_v4.md` before implementing changes.
+1. Read `PLAN_2026-12-30_v5.md` before implementing changes.
 2. Implement only the currently authorized phase.
 3. Keep the project local-first and single-owner.
 4. Use SQLAlchemy Async Core, not ORM.
@@ -567,4 +567,4 @@ documented runtime and migration roles and synthetic data.
 
 ---
 
-**Authoritative reference:** [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md)
+**Authoritative reference:** [`PLAN_2026-12-30_v5.md`](PLAN_2026-12-30_v5.md)
