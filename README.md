@@ -2,7 +2,9 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 5 is complete and accepted.** See the [strategy scanner reference](docs/strategy-scanner.md) for formulas, indicative trade plans, and verification.
+**Phase 6 is complete and accepted.** The [entry risk reference](docs/entry-risk.md) covers independent proposal assessment, sizing, market safety, and verification. Phase 7 adds simulated Paper execution.
+
+The [Phase 5 strategy scanner reference](docs/strategy-scanner.md) covers the strategy formulas and indicative trade plans.
 
 The authoritative product requirements, architecture decisions, implementation phases, and acceptance criteria are maintained in [`PLAN_2026-12-28_v4.md`](PLAN_2026-12-28_v4.md). This README covers local setup, verification, and recovery.
 

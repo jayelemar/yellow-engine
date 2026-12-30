@@ -19,6 +19,7 @@ from app.services.market_ingestion import (
 from app.services.market_rules import DAY_MS, INTERVAL_MS, Candle, Instrument
 from app.services.market_store import PublishedPair, epoch_ms
 from app.services.market_worker import MarketWorker
+from app.services.risk_filters import Lot, Notional, PriceBand, SpotRules
 
 NOW = datetime(2026, 12, 30, 12, 5, 10, tzinfo=UTC)
 INSTRUMENT = Instrument("BTCUSDT", "BTC", "USDT", True)
@@ -43,6 +44,46 @@ def ticker_event(when: datetime) -> dict:
         "E": epoch_ms(when),
         "c": "5000.50",
     }
+
+
+async def test_reference_stream_absence_uses_only_the_observed_average_window():
+    class AveragingClient(HistoryClient):
+        async def average_price(self, symbol):
+            assert symbol == INSTRUMENT.symbol
+            return {"price": "5000", "mins": 5, "closeTime": epoch_ms(NOW)}
+
+    pair = warm_pair(checkpoint=20)
+    feed = feed_for(pair, AveragingClient(), History())
+    rules = SpotRules(
+        symbol=INSTRUMENT.symbol,
+        observed_at=NOW,
+        trading=True,
+        order_types=("LIMIT",),
+        base_precision=4,
+        quote_precision=2,
+        price=Lot(minimum=0, maximum=100000, step="0.01"),
+        quantity=Lot(minimum="0.001", maximum=10, step="0.001"),
+        bands=(PriceBand(lower="0.9", upper="1.1", minutes=5),),
+        notionals=(Notional(minimum=1, minutes=5),),
+    )
+    pair.risk_rules = rules
+    event = {
+        "e": "referencePrice",
+        "s": INSTRUMENT.symbol,
+        "r": "5001",
+        "t": epoch_ms(NOW),
+    }
+    feed.accept_event(event)
+    assert pair.risk_reference is not None
+    assert str(pair.risk_reference.get(5, NOW)) == "5001"
+    feed.accept_event({**event, "r": "4000", "t": epoch_ms(NOW) - 1})
+    assert str(pair.risk_reference.get(5, NOW)) == "5001"
+    feed.accept_event({**event, "r": None, "t": 0})
+    await feed.read_risk_reference(pair, rules)
+    assert pair.risk_reference.get(1, NOW) is None
+    assert str(pair.risk_reference.get(5, NOW)) == "5000"
+    feed.accept_event({**event, "r": "NaN"})
+    assert pair.risk_reference is None
 
 
 def trade_payload(trade_id: int, when: datetime) -> dict:

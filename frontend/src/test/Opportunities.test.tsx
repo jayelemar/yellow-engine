@@ -9,6 +9,115 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+it('withdraws a stale risk pass or size when either scanner response has newer evidence', async () => {
+  const user = userEvent.setup()
+  const now = Date.now()
+  const revision = new Date(now).toISOString()
+  const expiry = new Date(now + 60_000).toISOString()
+  const market = {
+    state: 'normal', measured: 4, required: 3, lineup_size: 4, declining: 0,
+    btc_return: '0.01', declining_fraction: '0', measured_returns: {}, expires_at: expiry,
+  }
+  let listVersion = 1
+  let detailVersion = 1
+  const listPolicy = 1
+  let detailPolicy = 1
+  let listApproved = true
+  let detailApproved = true
+  let visibility: DocumentVisibilityState = 'visible'
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility)
+  vi.stubGlobal('fetch', vi.fn(async input => {
+    const url = String(input)
+    if (url === '/api/auth/session') return Response.json({ expires_in_ms: 60_000 })
+    if (url === '/api/trading-mode') return Response.json({ environment: 'paper', operation_mode: 'manual', revision })
+    if (url === '/api/market-data/opportunities' || url === '/api/market-data/opportunities/1') {
+      const isList = !url.endsWith('/1')
+      const version = isList ? listVersion : detailVersion
+      const policy = isList ? listPolicy : detailPolicy
+      const approved = isList ? listApproved : detailApproved
+      const instant = new Date(now + version * 10).toISOString()
+      const row = {
+        id: '1', state: 'ready', reason: 'ready', symbol: 'BTCUSDT', strategy: 'trend_following',
+        rank: 1, score: '0.8', evaluated_at: revision, cutoff: revision, valid_until: expiry, has_plan: true,
+        risk_approved: approved, risk_policy_revision: policy, risk_proposal_revision: String(version),
+        risk_evaluated_at: isList ? new Date(now + 100 + version).toISOString() : instant,
+        risk_publication_id: version,
+        risk_expires_at: expiry,
+        risk_reasons: approved ? [] : [isList ? 'exchange_reference_unavailable' : 'daily_loss_limit'],
+      }
+      const shared = {
+        environment: 'paper', mode_revision: revision, server_time: instant, market_snapshot_at: instant,
+        published_at: revision, regime: market, risk_policy_revision: policy, risk_publication_id: version,
+      }
+      if (isList) return Response.json({ ...shared, opportunities: [row, { ...row, id: '2', symbol: 'ETHUSDT' }] })
+      return Response.json({
+        ...shared, opportunity: row,
+        risk: {
+          environment: 'paper', proposal_id: '1', proposal_revision: String(version), policy_revision: policy,
+          approved, expires_at: expiry, reasons: approved ? [] :
+            [{ code: 'daily_loss_limit', fields: [], value: '21', limit: '20' }],
+          sizing: approved ? Object.fromEntries([
+            'quantity', 'entry_limit', 'buy_cost', 'stop', 'target', 'gross_target', 'net_target', 'stop_loss',
+            'entry_fee', 'target_fee', 'stop_fee', 'spread_bps', 'slippage_bps', 'reward_risk',
+          ].map(key => [key, '1.23'])) : null,
+        },
+        evidence: {
+          version: 1, cutoff: revision, plan_evaluated_at: revision, timeframes: {}, quote: {},
+          regime: market, scenario: {},
+          decision: { checks: [], plan: { reference: '100' }, factors: {} },
+        },
+      })
+    }
+    return Response.json({ connection: 'connected', published_at: revision, refresh_due: false, updated_at: revision, pairs: [] })
+  }))
+  render(<MemoryRouter initialEntries={['/scanner']}><App /></MemoryRouter>)
+  const table = await screen.findByRole('table', { name: 'Strategy opportunities' })
+  await user.click(await screen.findByRole('button', { name: 'Open BTCUSDT Trend Following analysis' }))
+  const detail = screen.getByRole('dialog')
+  expect(await within(detail).findByText('Modeled stop loss (USDT)')).toBeVisible()
+
+  async function repoll() {
+    await act(async () => {
+      visibility = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      visibility = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+  }
+
+  listApproved = false
+  await repoll()
+  expect(await within(detail).findByText('A current Binance filter reference price is unavailable')).toBeVisible()
+  expect(within(detail).queryByText('Modeled stop loss (USDT)')).toBeNull()
+
+  listApproved = true
+  listVersion = 2
+  await repoll()
+  expect(await within(detail).findByText('A fresh risk review is required.')).toBeVisible()
+  expect(within(detail).queryByText('Modeled stop loss (USDT)')).toBeNull()
+  expect(within(table).getAllByText('Risk checks passed')).toHaveLength(2)
+
+  detailVersion = 3
+  detailApproved = false
+  await repoll()
+  expect(await within(detail).findByText('Risk blocked this proposal.')).toBeVisible()
+  expect(within(detail).getByText('Daily loss cap reached · Measured 21 · Limit 20')).toBeVisible()
+  expect(within(table).getByText('Risk blocked')).toBeVisible()
+  expect(within(table).queryByText('Risk checks passed')).toBeNull()
+
+  listVersion = 3
+  detailPolicy = 2
+  await repoll()
+  expect(within(table).queryByText('Risk checks passed')).toBeNull()
+
+  detailVersion = 2
+  detailPolicy = 1
+  detailApproved = true
+  await repoll()
+  expect(within(table).getByText('Risk blocked')).toBeVisible()
+  expect(within(detail).queryByText('Modeled stop loss (USDT)')).toBeNull()
+})
+
 it('ranks and filters independently, opens a plan, and labels expired plans historical', async () => {
   const user = userEvent.setup()
   const now = new Date()

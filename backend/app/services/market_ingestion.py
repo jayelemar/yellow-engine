@@ -30,6 +30,12 @@ from app.services.market_store import (
     epoch_ms,
     utc_from_ms,
 )
+from app.services.risk_filters import (
+    EntryIntent,
+    Reference,
+    SpotRules,
+    parse_spot_rules,
+)
 
 LIVE_INTERVALS = ("1m", "5m", "15m", "1h", "4h")
 BAR_GRACE_MS = 5_000
@@ -97,6 +103,9 @@ class LivePair:
     ticker_at: datetime | None = None
     metadata_at: datetime | None = None
     metadata_reason: str | None = None
+    risk_rules: SpotRules | None = None
+    risk_reference: Reference | None = None
+    risk_history_through: int | None = None
     daily_checked: date | None = None
     daily_reason: str | None = None
     pending_bars: dict[str, dict[int, Candle]] = field(default_factory=dict)
@@ -151,7 +160,14 @@ class LivePair:
         if interval not in LIVE_INTERVALS or payload["x"] is not True:
             return
         candle = parse_candles(
-            [[payload[key] for key in ("t", "o", "h", "l", "c", "v", "T", "q")]],
+            [
+                [
+                    *(payload[key] for key in ("t", "o", "h", "l", "c", "v", "T", "q")),
+                    None,
+                    None,
+                    payload.get("Q"),
+                ]
+            ],
             interval=interval,
         )[0]
         pending = self.pending_bars.setdefault(interval, {})
@@ -231,6 +247,7 @@ class MarketFeed:
             tasks.create_task(self.receive())
             tasks.create_task(self.update_metadata())
             tasks.create_task(self.recover())
+            tasks.create_task(self.update_risk_evidence())
 
     async def receive(self) -> None:
         try:
@@ -252,6 +269,9 @@ class MarketFeed:
         if pair is None:
             return
         event = payload["e"]
+        if event == "referencePrice":
+            self.accept_risk_reference(pair, payload)
+            return
         occurred = utc_from_ms(int(payload["E"]))
         if occurred > self.clock() + timedelta(seconds=5):
             raise ValueError("Market event has a future timestamp")
@@ -273,14 +293,14 @@ class MarketFeed:
         logger = structlog.get_logger(__name__)
         while True:
             try:
-                instruments = {
-                    row.symbol: row
-                    for row in parse_instruments(await self.client.exchange_info())
-                }
+                metadata = await self.client.exchange_info()
+                instruments = {row.symbol: row for row in parse_instruments(metadata)}
+                raw_symbols = {row["symbol"]: row for row in metadata["symbols"]}
                 observed = self.clock()
                 for symbol, pair in self.pairs.items():
                     current = instruments.get(symbol)
                     pair.metadata_at = observed
+                    pair.risk_rules = None
                     if (
                         current is None
                         or current.base_asset != pair.instrument.base_asset
@@ -293,9 +313,145 @@ class MarketFeed:
                         pair.metadata_reason = (
                             REASONS[reason] if reason is not None else None
                         )
+                        try:
+                            pair.risk_rules = parse_spot_rules(
+                                raw_symbols[symbol],
+                                metadata["exchangeFilters"],
+                                observed,
+                            )
+                        except (ArithmeticError, KeyError, TypeError, ValueError):
+                            # Keep Phase 4 availability independent of filter parsing.
+                            pass
             except (MarketDataError, ValueError):
                 logger.warning("market_symbol_status_retry")
             await asyncio.sleep(METADATA_PERIOD)
+
+    async def update_risk_evidence(self) -> None:
+        logger = structlog.get_logger(__name__)
+        parallelism = asyncio.Semaphore(4)
+
+        async def update(pair: LivePair) -> None:
+            async with parallelism:
+                try:
+                    await self.repair_risk_history(pair)
+                except (
+                    MarketDataError,
+                    ArithmeticError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ):
+                    logger.warning(
+                        "risk_history_unavailable", symbol=pair.instrument.symbol
+                    )
+                if pair.risk_rules is None:
+                    pair.risk_reference = None
+                    return
+                try:
+                    await self.read_risk_reference(pair, pair.risk_rules)
+                except (
+                    MarketDataError,
+                    ArithmeticError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ):
+                    logger.warning(
+                        "risk_reference_unavailable", symbol=pair.instrument.symbol
+                    )
+
+        while True:
+            async with asyncio.TaskGroup() as batch:
+                for pair in self.pairs.values():
+                    batch.create_task(update(pair))
+            await asyncio.sleep(10)
+
+    async def repair_risk_history(self, pair: LivePair) -> None:
+        step = INTERVAL_MS["1h"]
+        cutoff = epoch_ms(self.clock()) // step * step
+        if (
+            pair.risk_history_through == cutoff
+            or pair.closed_through.get("1h", 0) < cutoff - step
+        ):
+            return
+        candles = await closed_history(
+            self.client,
+            self.storage,
+            pair.instrument.symbol,
+            pair.instrument_id,
+            "1h",
+            cutoff - 25 * step,
+            cutoff,
+            step,
+            require_taker_buy_quote=True,
+        )
+        if len(candles) == 25 and all(
+            candle.taker_buy_quote is not None for candle in candles
+        ):
+            pair.risk_history_through = cutoff
+
+    def accept_risk_reference(self, pair: LivePair, payload: dict) -> None:
+        prior = pair.risk_reference
+        try:
+            if type(payload["t"]) is not int or payload["t"] < 0:
+                raise ValueError("Invalid reference timestamp")
+            observed_at = utc_from_ms(payload["t"])
+            received_at = self.clock()
+            if observed_at > received_at:
+                return
+            raw_price = payload["r"]
+            if raw_price is not None and not isinstance(raw_price, str):
+                raise ValueError("Invalid reference price")
+            price = Decimal(raw_price) if raw_price is not None else None
+            if price is not None and (not price.is_finite() or price <= 0):
+                raise ValueError("Invalid reference price")
+            if (
+                prior is not None
+                and prior.exchange_at is not None
+                and payload["t"]
+                and observed_at < prior.exchange_at
+            ):
+                return
+            reference = Reference(
+                checked_at=received_at,
+                exchange_price=price,
+                exchange_at=observed_at if payload["t"] else None,
+            )
+            if prior is not None and prior.exchange_price is None and price is None:
+                reference = reference.model_copy(
+                    update={
+                        "average_price": prior.average_price,
+                        "average_at": prior.average_at,
+                        "average_minutes": prior.average_minutes,
+                    }
+                )
+            pair.risk_reference = reference
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            pair.risk_reference = None
+
+    async def read_risk_reference(self, pair: LivePair, rules: SpotRules) -> None:
+        windows = set(rules.reference_windows(EntryIntent.PRICED_BUY))
+        windows.update(rules.reference_windows(EntryIntent.MARKET_BUY))
+        if (
+            not (windows - {0})
+            or pair.risk_reference is None
+            or pair.risk_reference.exchange_price is not None
+        ):
+            return
+        average = await self.client.average_price(pair.instrument.symbol)
+        current = pair.risk_reference
+        if (
+            pair.risk_rules is rules
+            and current is not None
+            and current.exchange_price is None
+        ):
+            pair.risk_reference = Reference(
+                checked_at=current.checked_at,
+                exchange_at=current.exchange_at,
+                average_price=average["price"],
+                average_at=utc_from_ms(average["closeTime"]),
+                average_minutes=average["mins"],
+            )
 
     async def recover(self) -> None:
         logger = structlog.get_logger(__name__)

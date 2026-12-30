@@ -4,6 +4,7 @@ import { Card, CardDescription, CardHeader } from '@/components/ui/card'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import type { MarketGateFailures } from '@/hooks/use-market-data'
 import { useTradingMode, type TradingMode } from '@/hooks/use-trading-mode'
+import { riskExplanation, riskLabel } from '@/lib/risk'
 import { SNAPSHOT_TTL, useVisibleSnapshot } from '@/hooks/use-visible-snapshot'
 import {
   currentOpportunity, isOpportunityDetail, isOpportunitySnapshot, marketSnapshotTime, matchesMode,
@@ -13,7 +14,41 @@ import {
 
 const selectClass = 'min-h-9 rounded-md border bg-background px-2 text-sm text-foreground'
 const HISTORICAL_WINDOW = 30 * 60_000
-type MarketScope = Pick<OpportunityDetail, 'market_snapshot_at' | 'environment' | 'mode_revision'>
+type MarketScope = Pick<OpportunityDetail, 'market_snapshot_at' | 'environment' | 'mode_revision' | 'risk_policy_revision' | 'risk_publication_id'>
+
+interface RiskReading {
+  approved: boolean
+  reasons: string[]
+  policyRevision: number
+  proposalRevision: string
+  proposalAt: number
+  publicationId: number
+  evaluatedAt: number
+  expiresAt: number
+  cutoff: number
+}
+
+function scopeRisk(row: Opportunity): RiskReading | null {
+  if (row.risk_approved == null || row.risk_policy_revision == null || !row.risk_proposal_revision
+    || !row.risk_evaluated_at || !row.risk_expires_at) return null
+  return {
+    approved: row.risk_approved, reasons: row.risk_reasons ?? [], policyRevision: row.risk_policy_revision,
+    proposalRevision: row.risk_proposal_revision, proposalAt: Date.parse(row.evaluated_at),
+    publicationId: row.risk_publication_id ?? 0,
+    evaluatedAt: Date.parse(row.risk_evaluated_at),
+    expiresAt: Date.parse(row.risk_expires_at), cutoff: Date.parse(row.cutoff),
+  }
+}
+
+function laterRisk(previous: RiskReading | undefined, next: RiskReading) {
+  if (!previous || previous.policyRevision < next.policyRevision) return true
+  if (previous.policyRevision > next.policyRevision) return false
+  if (next.publicationId !== previous.publicationId) return next.publicationId > previous.publicationId
+  if (next.proposalAt !== previous.proposalAt) return next.proposalAt > previous.proposalAt
+  if (next.proposalRevision !== previous.proposalRevision) return !next.approved
+  return next.evaluatedAt > previous.evaluatedAt ||
+    (next.evaluatedAt === previous.evaluatedAt && !next.approved)
+}
 type Withdrawal = MarketScope & { opportunity: Opportunity }
 type RegimeReading = {
   at: number
@@ -105,6 +140,9 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
   const [sort, setSort] = useState('rank')
   const [selected, setSelected] = useState<Opportunity | null>(null)
   const [withdrawals, setWithdrawals] = useState(new Map<string, Withdrawal>())
+  const [riskReadings, setRiskReadings] = useState(new Map<string, RiskReading>())
+  const [latestPolicyRevision, setLatestPolicyRevision] = useState(0)
+  const [latestPublicationId, setLatestPublicationId] = useState(0)
   const [regimeReading, setRegimeReading] = useState<RegimeReading | null>(null)
   const [adverseRegimeAt, setAdverseRegimeAt] = useState(Number.NEGATIVE_INFINITY)
   const { environment: activeEnvironment, revision } = mode
@@ -143,14 +181,35 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
       return next
     })
   }, [])
+  const rememberRisk = useCallback((source: MarketScope & { server_time: string }, rows: Opportunity[]) => {
+    if (source.environment !== activeEnvironment || source.mode_revision !== revision) return
+    const policyRevision = Math.max(source.risk_policy_revision ?? 0, ...rows.map(row => row.risk_policy_revision ?? 0))
+    setLatestPolicyRevision(previous => Math.max(previous, policyRevision))
+    const publicationId = Math.max(source.risk_publication_id ?? 0, ...rows.map(row => row.risk_publication_id ?? 0))
+    setLatestPublicationId(previous => Math.max(previous, publicationId))
+    setRiskReadings(previous => {
+      const next = new Map(previous)
+      const now = Date.parse(source.server_time)
+      for (const [id, reading] of next) {
+        if (reading.cutoff + HISTORICAL_WINDOW <= now) next.delete(id)
+      }
+      for (const row of rows) {
+        const reading = scopeRisk(row)
+        if (reading && laterRisk(next.get(row.id), reading)) next.set(row.id, reading)
+      }
+      return next
+    })
+  }, [activeEnvironment, revision])
   const rememberList = useCallback((data: OpportunitySnapshot, requestedAt: number) => {
     rememberWithdrawals(data, data.opportunities)
     rememberRegime(data, requestedAt, 'list')
-  }, [rememberWithdrawals, rememberRegime])
+    rememberRisk(data, data.opportunities)
+  }, [rememberWithdrawals, rememberRegime, rememberRisk])
   const rememberDetail = useCallback((data: OpportunityDetail, requestedAt: number) => {
     rememberWithdrawals(data, [data.opportunity])
     rememberRegime(data, requestedAt, 'detail')
-  }, [rememberWithdrawals, rememberRegime])
+    rememberRisk(data, [data.opportunity])
+  }, [rememberWithdrawals, rememberRegime, rememberRisk])
   const snapshot = useVisibleSnapshot(OPPORTUNITIES_PATH, isOpportunitySnapshot, onSessionExpired, rememberList)
   const detailSnapshot = useVisibleSnapshot(
     selected ? `${OPPORTUNITIES_PATH}/${selected.id}` : null, isOpportunityDetail, onSessionExpired,
@@ -188,6 +247,8 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
     ? withdrawOpportunity(detailRow, recorded.opportunity, detailNow) : detailRow)
   const effectiveDetail = reconciledDetail && (listedAt >= detailedAt
     ? withdrawOpportunity(reconciledDetail, listed, serverNow) : reconciledDetail)
+  const riskNow = Math.max(serverNow, detailNow)
+  const selectedRisk = selected ? riskReadings.get(selected.id) : undefined
   const displayedRegime = scopeChanged ? null : regimeReading
   const regimeAge = displayedRegime
     ? Math.max(0, Math.max(snapshot.now, detailSnapshot.now) - displayedRegime.requestedAt) : 0
@@ -268,7 +329,12 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
                 </tr>
               </thead>
               <tbody className="divide-y">
-                {visible.map(row => (
+                {visible.map(row => {
+                  const risk = riskReadings.get(row.id)
+                  const currentRisk = risk?.policyRevision === latestPolicyRevision
+                    && risk.publicationId === latestPublicationId ? risk : undefined
+                  const showPass = currentRisk?.approved && row.state === 'ready' && riskNow < currentRisk.expiresAt
+                  return (
                   <tr key={row.id} className="align-top">
                     <td className="px-3 py-3 tabular-nums sm:px-4">{row.rank ?? '—'}</td>
                     <th scope="row" className="px-3 py-3 text-left font-semibold sm:px-4">
@@ -279,6 +345,9 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
                         {stateLabels[row.state]}
                       </span>
                       <span className="block text-xs text-muted-foreground">{reasonLabels[row.reason] ?? 'Review the evidence'}</span>
+                      {showPass || currentRisk?.approved === false ? <span className="block pt-1 text-xs">
+                        {showPass ? 'Risk checks passed' : 'Risk blocked'}
+                      </span> : null}
                     </td>
                     <td className="px-3 py-3 sm:px-4">
                       <SheetTrigger
@@ -290,7 +359,8 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
                       </SheetTrigger>
                     </td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
           </div>
@@ -302,7 +372,9 @@ function ScopedOpportunities({ mode, onSessionExpired, marketGateFailures }: Sca
               <SheetDescription>Analysis only · Uncalibrated</SheetDescription>
             </SheetHeader>
             {detail && effectiveDetail
-              ? <DetailBody data={detail} current={effectiveDetail} stale={detailStale} serverNow={detailNow} />
+              ? <DetailBody data={detail} current={effectiveDetail} stale={detailStale} serverNow={riskNow}
+                  latestRisk={selectedRisk?.policyRevision === latestPolicyRevision
+                    && selectedRisk.publicationId === latestPublicationId ? selectedRisk : undefined} />
               : <p className="p-4 text-muted-foreground" role="status">
                 {detailSnapshot.readFailed ? 'This opportunity is unavailable for the current scanner snapshot.' : 'Loading analysis…'}
               </p>}
@@ -341,11 +413,19 @@ function Value({ name, value }: { name: string; value: React.ReactNode }) {
   return <><dt className="text-muted-foreground">{name}</dt><dd className="min-w-0 break-all text-right tabular-nums">{value}</dd></>
 }
 
-function DetailBody({ data, current, stale, serverNow }: {
-  data: OpportunityDetail; current: Opportunity; stale: boolean; serverNow: number
+function DetailBody({ data, current, stale, serverNow, latestRisk }: {
+  data: OpportunityDetail; current: Opportunity; stale: boolean; serverNow: number; latestRisk?: RiskReading
 }) {
   const { decision, scenario, timeframes, quote, regime, plan_evaluated_at: planAt } = data.evidence
   const historical = current.state !== 'ready' || stale
+  const risk = data.risk?.proposal_id === current.id && data.risk.environment === data.environment ? data.risk : null
+  const matched = risk && latestRisk && risk.policy_revision === latestRisk.policyRevision
+    && risk.proposal_revision === latestRisk.proposalRevision && risk.approved === latestRisk.approved
+    && risk.reasons.length === latestRisk.reasons.length
+    && risk.reasons.every((reason, index) => reason.code === latestRisk.reasons[index]) ? risk : null
+  const riskApproved = Boolean(matched?.approved && latestRisk?.approved && !historical &&
+    serverNow < Math.min(Date.parse(matched.expires_at), latestRisk.expiresAt))
+  const riskBlocked = latestRisk?.approved === false
   return (
     <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4 sm:p-5">
       <div role="status" className="space-y-1">
@@ -353,6 +433,33 @@ function DetailBody({ data, current, stale, serverNow }: {
         <p className="text-muted-foreground">{reasonLabels[current.reason] ?? 'Review the evidence below'}</p>
         {stale && <p className="text-muted-foreground">The latest detail is unavailable. Showing historical evidence.</p>}
       </div>
+
+      {risk || latestRisk ? <section className="space-y-2 rounded-lg border p-3" aria-label="Entry risk review">
+        <h3 className="font-semibold">Entry risk review</h3>
+        <p className="text-sm">{riskBlocked ? 'Risk blocked this proposal.' : riskApproved
+          ? 'Risk checks passed for this proposal.' : 'A fresh risk review is required.'}</p>
+        {riskBlocked && latestRisk.reasons.length ? <ul className="list-disc space-y-1 pl-4 text-sm">
+          {matched
+            ? matched.reasons.map(reason => <li key={reason.code}>{riskExplanation(reason)}</li>)
+            : latestRisk.reasons.map(code => <li key={code}>{riskLabel(code)}</li>)}
+        </ul> : null}
+        {riskApproved && risk?.sizing ? <Values values={[
+          ['Base quantity', <DecimalValue value={risk.sizing.quantity} />],
+          ['Priced entry (USDT)', risk.sizing.entry_limit ? <DecimalValue value={risk.sizing.entry_limit} /> : 'Market'],
+          ['All-in buy cost (USDT)', <DecimalValue value={risk.sizing.buy_cost} />],
+          ['Stop (USDT)', <DecimalValue value={risk.sizing.stop} />],
+          ['Target (USDT)', <DecimalValue value={risk.sizing.target} />],
+          ['Gross target P/L (USDT)', <DecimalValue value={risk.sizing.gross_target} />],
+          ['Net target P/L (USDT)', <DecimalValue value={risk.sizing.net_target} />],
+          ['Modeled stop loss (USDT)', <DecimalValue value={risk.sizing.stop_loss} />],
+          ['Entry fee (USDT)', <DecimalValue value={risk.sizing.entry_fee} />],
+          ['Target fee (USDT)', <DecimalValue value={risk.sizing.target_fee} />],
+          ['Stop fee (USDT)', <DecimalValue value={risk.sizing.stop_fee} />],
+          ['Spread (bps)', <DecimalValue value={risk.sizing.spread_bps} />],
+          ['Slippage per side (bps)', <DecimalValue value={risk.sizing.slippage_bps} />],
+          ['Net reward-to-risk', <DecimalValue value={risk.sizing.reward_risk} />],
+        ]} /> : null}
+      </section> : null}
 
       {decision.plan && (
         <section className="space-y-2" aria-label="Indicative trade plan">

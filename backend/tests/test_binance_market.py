@@ -272,6 +272,7 @@ async def test_market_stream_echoes_ping_and_surfaces_disconnect(
         "btcusdt@ticker",
         "btcusdt@aggTrade",
         "btcusdt@depth",
+        "btcusdt@referencePrice",
         "btcusdt@kline_1m",
         "btcusdt@kline_5m",
         "btcusdt@kline_15m",

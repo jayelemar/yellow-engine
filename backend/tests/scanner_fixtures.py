@@ -8,6 +8,7 @@ from app.services.market_ingestion import LivePair, MarketFeed
 from app.services.market_rules import INTERVAL_MS, Book, Candle, Instrument
 from app.services.market_store import MarketWriter, PublishedPair, epoch_ms
 from app.services.market_worker import MarketWorker
+from app.services.risk_filters import Lot, Notional, SpotRules
 from app.services.strategy_indicators import WINDOW, close_boundary
 
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "ZECUSDT")
@@ -76,6 +77,10 @@ class FixtureMarket:
                 str(row.volume),
                 row.open_ms + step - 1,
                 str(row.quote_volume),
+                1,
+                "0",
+                str(row.quote_volume / 2),
+                "0",
             ]
             for row in fixture_window(symbol, interval, epoch_ms(self.now))
             if start <= row.open_ms <= end
@@ -129,4 +134,15 @@ def refresh_quotes(worker: MarketWorker, now: datetime) -> None:
         )
         pair.book_at = now
         pair.metadata_at = now
+        pair.risk_rules = SpotRules(
+            symbol=symbol,
+            observed_at=now,
+            trading=True,
+            order_types=("LIMIT", "MARKET"),
+            base_precision=4,
+            quote_precision=3,
+            price=Lot(minimum=D(".001"), maximum=D("100000"), step=D(".001")),
+            quantity=Lot(minimum=D(".0001"), maximum=D("100"), step=D(".0001")),
+            notionals=(Notional(minimum=D("1"), minutes=0),),
+        )
         pair.daily_checked = now.date()

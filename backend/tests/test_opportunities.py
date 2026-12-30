@@ -128,7 +128,14 @@ async def test_worker_replay_current_expired_recovered_and_isolated(
         assert (await client.get(f"{PATH}/bad")).status_code == 422
         assert (await client.get(f"{PATH}/9999999999999999999")).status_code == 404
         await worker.persist_snapshot(writer)
-        assert (await client.get(PATH)).json() == snapshot
+        replay = (await client.get(PATH)).json()
+        assert replay["risk_publication_id"] > snapshot["risk_publication_id"]
+        for payload in (snapshot, replay):
+            payload.pop("risk_publication_id")
+            for row in payload["opportunities"]:
+                row.pop("risk_publication_id")
+                row.pop("risk_proposal_revision")
+        assert replay == snapshot
         assert await counts(migration) == (12, len(ready), len(ready), 0, 0, 0)
 
         now += timedelta(seconds=16)
@@ -201,7 +208,17 @@ async def test_worker_replay_current_expired_recovered_and_isolated(
     async with market_writer(runtime) as restarted_writer:
         restarted = await fixture_worker(restarted_writer, clock)
         await restarted.persist_snapshot(restarted_writer)
-        assert (await client.get(detail_url)).json() == recovered
+        detail_after_restart = (await client.get(detail_url)).json()
+        assert (
+            detail_after_restart["risk_publication_id"]
+            > recovered["risk_publication_id"]
+        )
+        for payload in (detail_after_restart, recovered):
+            payload.pop("risk_publication_id")
+            payload["opportunity"].pop("risk_publication_id")
+            payload["opportunity"].pop("risk_proposal_revision")
+            payload["risk"].pop("proposal_revision")
+        assert detail_after_restart == recovered
         assert await counts(migration) == (12, len(ready), audit_after_gap + 1, 0, 0, 0)
 
         now = NOW.replace(minute=15)

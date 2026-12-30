@@ -1,4 +1,5 @@
 import type { TradingEnvironment, TradingMode } from '@/hooks/use-trading-mode'
+import { isRiskDecision, type RiskDecision } from '@/lib/risk'
 
 export const OPPORTUNITIES_PATH = '/api/market-data/opportunities'
 export const strategyLabels = {
@@ -49,12 +50,21 @@ export interface Opportunity {
   has_plan: boolean
   rank: number | null
   score: string | null
+  risk_approved?: boolean | null
+  risk_reasons?: string[]
+  risk_expires_at?: string | null
+  risk_evaluated_at?: string | null
+  risk_policy_revision?: number | null
+  risk_proposal_revision?: string | null
+  risk_publication_id?: number | null
 }
 interface ScopedSnapshot {
   environment: TradingEnvironment
   mode_revision: string
   server_time: string
   market_snapshot_at: string | null
+  risk_policy_revision?: number | null
+  risk_publication_id?: number | null
 }
 export interface MarketRegime {
   state: keyof typeof regimeLabels
@@ -82,6 +92,7 @@ export interface OpportunityDetail extends ScopedSnapshot {
   published_at: string
   regime: MarketRegime | null
   opportunity: Opportunity
+  risk?: RiskDecision | null
   evidence: {
     version: number
     cutoff: string
@@ -105,6 +116,8 @@ function timestamp(value: unknown): value is string {
 function isScoped(value: unknown): value is ScopedSnapshot & Record<string, unknown> {
   return record(value) && (value.environment === 'paper' || value.environment === 'live') &&
     timestamp(value.mode_revision) && timestamp(value.server_time) &&
+    (value.risk_policy_revision == null || Number.isSafeInteger(value.risk_policy_revision)) &&
+    (value.risk_publication_id == null || Number.isSafeInteger(value.risk_publication_id)) &&
     (value.market_snapshot_at === null || timestamp(value.market_snapshot_at))
 }
 
@@ -115,7 +128,12 @@ function isOpportunity(value: unknown): value is Opportunity {
     typeof value.reason === 'string' && timestamp(value.evaluated_at) && timestamp(value.cutoff) &&
     timestamp(value.valid_until) && typeof value.has_plan === 'boolean' &&
     (value.rank === null || (Number.isInteger(value.rank) && Number(value.rank) > 0)) &&
-    (value.score === null || typeof value.score === 'string')
+    (value.score === null || typeof value.score === 'string') &&
+    (value.risk_approved == null || (typeof value.risk_approved === 'boolean' &&
+      timestamp(value.risk_expires_at) && timestamp(value.risk_evaluated_at) &&
+      Number.isSafeInteger(value.risk_policy_revision) && typeof value.risk_proposal_revision === 'string' &&
+      (Number.isSafeInteger(value.risk_publication_id) || (!value.risk_approved && value.risk_publication_id == null)) &&
+      Array.isArray(value.risk_reasons) && value.risk_reasons.every(reason => typeof reason === 'string')))
 }
 
 function isRegime(value: unknown): value is MarketRegime {
@@ -132,6 +150,7 @@ export function isOpportunitySnapshot(value: unknown): value is OpportunitySnaps
 export function isOpportunityDetail(value: unknown): value is OpportunityDetail {
   if (!isScoped(value) || !timestamp(value.published_at) || !isOpportunity(value.opportunity) || !record(value.evidence)) return false
   if (value.regime !== null && !isRegime(value.regime)) return false
+  if (value.risk != null && !isRiskDecision(value.risk)) return false
   const evidence = value.evidence
   return evidence.version === 1 && timestamp(evidence.cutoff) && record(evidence.timeframes) &&
     record(evidence.quote) && isRegime(evidence.regime) && record(evidence.scenario) && record(evidence.decision) &&
@@ -152,7 +171,7 @@ export function marketSnapshotTime(data: Pick<ScopedSnapshot, 'market_snapshot_a
 export function currentOpportunity(row: Opportunity, stale: boolean, serverNow: number): Opportunity {
   const expired = row.state !== 'invalidated' && serverNow >= Date.parse(row.cutoff) + 15 * 60_000
   if (row.state !== 'invalidated' && (expired || stale || Date.parse(row.valid_until) <= serverNow)) {
-    return { ...row, state: 'invalidated', reason: expired ? 'window_expired' : 'snapshot_stale', rank: null, score: null }
+    return { ...row, state: 'invalidated', reason: expired ? 'window_expired' : 'snapshot_stale', rank: null, score: null, risk_approved: null }
   }
   return row
 }

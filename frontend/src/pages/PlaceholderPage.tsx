@@ -7,7 +7,7 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Construction } from 'lucide-react'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { useTradingMode, type OperationMode, type TradingEnvironment } from '@/hooks/use-trading-mode'
 
@@ -15,14 +15,16 @@ interface PlaceholderPageProps {
   title: string
   description: string
   settings?: boolean
+  afterSettings?: ReactNode
 }
 
 export default function PlaceholderPage({
   title,
   description,
   settings = false,
+  afterSettings,
 }: PlaceholderPageProps) {
-  if (settings) return <TradingSettings title={title} description={description} />
+  if (settings) return <TradingSettings title={title} description={description} afterSettings={afterSettings} />
 
   return (
     <section className="mx-auto flex w-full max-w-6xl flex-col gap-8">
@@ -62,7 +64,7 @@ export default function PlaceholderPage({
   )
 }
 
-function TradingSettings({ title, description }: { title: string; description: string }) {
+function TradingSettings({ title, description, afterSettings }: { title: string; description: string; afterSettings?: ReactNode }) {
   const { mode, available, loading, pending, error, refresh, transition } = useTradingMode()
   const [confirmation, setConfirmation] = useState<{
     environment: TradingEnvironment
@@ -144,6 +146,7 @@ function TradingSettings({ title, description }: { title: string; description: s
           </> : null}
         </CardContent>
       </Card>
+      {afterSettings}
     </section>
   )
 }

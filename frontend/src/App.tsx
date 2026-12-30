@@ -1,6 +1,7 @@
 
 import { Navigate, Route, Routes, useLocation } from 'react-router'
 import { Button } from '@/components/ui/button'
+import { RiskPanel } from '@/components/RiskPanel'
 import { useOwnerSession } from '@/hooks/use-owner-session'
 import AppLayout from './components/layout/AppLayout'
 import MarketScannerPage from './pages/MarketScannerPage'
@@ -50,10 +51,10 @@ function App() {
         <Route
           path="dashboard"
           element={
-            <PlaceholderPage
-              title="Dashboard"
-              description="Your trading workspace at a glance."
-            />
+            <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
+              <h1 className="text-3xl font-semibold tracking-tight">Dashboard</h1>
+              <RiskPanel onSessionExpired={recheckExpiredSession} />
+            </section>
           }
         />
 
@@ -89,6 +90,7 @@ function App() {
               title="Settings"
               description="Choose the trading environment and manage Paper automation."
               settings
+              afterSettings={<RiskPanel settings onSessionExpired={recheckExpiredSession} />}
             />
           }
         />
