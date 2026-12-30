@@ -115,6 +115,11 @@ export default function AppLayout({
 
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             {mode?.environment === 'live' ? <span role="status" className="rounded-md border border-red-700 bg-red-700 px-2.5 py-1 text-xs font-bold tracking-wide text-white">LIVE</span> : null}
+            {mode?.environment === 'live' && mode.exchange_target === 'testnet' ? (
+              <span className="rounded-md border border-amber-400 px-2.5 py-1 text-xs font-semibold">
+                TESTNET · VIRTUAL FUNDS
+              </span>
+            ) : null}
             <span data-testid="trading-mode-status" className={`rounded-md border px-2.5 py-1 text-xs font-medium tracking-wide ${mode?.environment === 'live' ? 'border-red-300 bg-red-50 text-red-900 dark:bg-red-950/40 dark:text-red-100' : 'bg-muted text-muted-foreground'}`}>
               {mode ? `${mode.environment === 'live' ? 'Live' : 'Paper'} · ${mode.operation_mode === 'manual' ? 'Manual' : 'Automated'}${available ? '' : ' (last known)'}` : loading ? 'Mode loading' : 'Mode unavailable'}
             </span>

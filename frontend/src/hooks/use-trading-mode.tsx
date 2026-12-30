@@ -6,6 +6,7 @@ export interface TradingMode {
   environment: TradingEnvironment
   operation_mode: OperationMode
   revision: string
+  exchange_target?: 'disabled' | 'production' | 'testnet'
 }
 
 type TradingModeContextValue = {

@@ -475,6 +475,133 @@ Index(
     postgresql_where=paper_journal.c.net_pnl.is_not(None),
 )
 
+live_account = Table(
+    "live_account",
+    metadata,
+    singleton(),
+    Column("target", String(10), nullable=False),
+    Column("account", String(32), nullable=False),
+    Column("starting_usdt", AMOUNT, nullable=False),
+    Column("high_water_usdt", AMOUNT, nullable=False),
+    Column("snapshot", JSONB, nullable=False),
+    timestamp("checked_at"),
+    CheckConstraint("id = 1", name="singleton"),
+    CheckConstraint("target IN ('testnet','production')", name="approved_target"),
+    UniqueConstraint("target", "account", name="uq_live_account_binding"),
+)
+
+live_proposals = Table(
+    "live_proposals",
+    metadata,
+    Column("target", String(10), primary_key=True),
+    Column("account", String(32), primary_key=True),
+    Column("signal_id", BigInteger, primary_key=True),
+    Column("revision", Uuid, nullable=False),
+    Column("mode_revision", TIMESTAMP, nullable=False),
+    Column("expires_at", TIMESTAMP, nullable=False),
+    Column("terms", JSONB, nullable=False),
+    ForeignKeyConstraint(
+        ["target", "account"], ["live_account.target", "live_account.account"]
+    ),
+)
+
+live_trades = Table(
+    "live_trades",
+    metadata,
+    Column("target", String(10), primary_key=True),
+    Column("account", String(32), primary_key=True),
+    Column("id", Uuid, primary_key=True),
+    Column("candidate", String(120), nullable=False),
+    Column("signal_id", BigInteger, nullable=False),
+    Column("approval_revision", Uuid, nullable=False),
+    Column(
+        "instrument_id", BigInteger, ForeignKey("market_instruments.id"), nullable=False
+    ),
+    Column("symbol", String(32), nullable=False),
+    Column("active", Boolean, nullable=False),
+    Column("state", JSONB, nullable=False),
+    timestamp(),
+    Column("settled_at", TIMESTAMP),
+    Column("net_usdt", AMOUNT),
+    ForeignKeyConstraint(
+        ["target", "account"], ["live_account.target", "live_account.account"]
+    ),
+    UniqueConstraint("target", "account", "candidate", name="uq_live_trade_candidate"),
+)
+Index(
+    "ix_live_trades_one_active",
+    live_trades.c.target,
+    live_trades.c.account,
+    unique=True,
+    postgresql_where=live_trades.c.active,
+)
+Index(
+    "ix_live_trade_settlement",
+    live_trades.c.target,
+    live_trades.c.account,
+    live_trades.c.settled_at,
+    postgresql_where=live_trades.c.net_usdt.is_not(None),
+)
+Index(
+    "ix_live_trade_residual_history",
+    live_trades.c.target,
+    live_trades.c.account,
+    live_trades.c.created_at,
+    live_trades.c.id,
+    postgresql_where=text("(state ->> 'status') = 'residual'"),
+)
+
+live_orders = Table(
+    "live_orders",
+    metadata,
+    Column("target", String(10), primary_key=True),
+    Column("account", String(32), primary_key=True),
+    Column("client_id", String(36), primary_key=True),
+    Column("trade_id", Uuid, nullable=False),
+    Column("symbol", String(32), nullable=False),
+    Column("role", String(8), nullable=False),
+    Column("quantity", AMOUNT, nullable=False),
+    Column("price", AMOUNT),
+    Column("exchange_id", String(32)),
+    Column("status", String(24), nullable=False),
+    Column("evidence", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    timestamp(),
+    ForeignKeyConstraint(
+        ["target", "account", "trade_id"],
+        ["live_trades.target", "live_trades.account", "live_trades.id"],
+    ),
+    CheckConstraint("role IN ('entry','stop','exit')", name="role"),
+    CheckConstraint("quantity > 0", name="quantity"),
+    UniqueConstraint(
+        "target", "account", "symbol", "exchange_id", name="uq_live_exchange_order"
+    ),
+)
+Index(
+    "ix_live_orders_trade",
+    live_orders.c.target,
+    live_orders.c.account,
+    live_orders.c.trade_id,
+)
+Index(
+    "ix_live_orders_one_working",
+    live_orders.c.target,
+    live_orders.c.account,
+    live_orders.c.trade_id,
+    unique=True,
+    postgresql_where=text(
+        "role <> 'entry' AND status IN ('SUBMITTED','NEW','PARTIALLY_FILLED',"
+        "'PENDING_CANCEL','PENDING_NEW')"
+    ),
+)
+Index(
+    "ix_live_orders_one_entry",
+    live_orders.c.target,
+    live_orders.c.account,
+    live_orders.c.trade_id,
+    unique=True,
+    postgresql_where=text("role = 'entry'"),
+)
+
 audit_events = Table(
     "audit_events",
     metadata,

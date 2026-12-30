@@ -133,6 +133,12 @@ function TradingSettings({ title, description, afterSettings }: { title: string;
             {currentConfirmation ? <div className="rounded-lg border border-amber-500/50 bg-amber-50 p-4 text-amber-950 dark:bg-amber-950/20 dark:text-amber-100" aria-labelledby="mode-confirm-heading">
               <h2 id="mode-confirm-heading" className="font-semibold">Confirm {currentConfirmation.reason === 'environment' ? `switch to ${currentConfirmation.environment === 'live' ? 'Live' : 'Paper'} Manual` : 'Paper Automated'}</h2>
               <p className="mt-1 text-sm">{currentConfirmation.reason === 'environment' ? `The environment will change to ${currentConfirmation.environment === 'live' ? 'Live' : 'Paper'} Manual.` : 'The worker will simulate buys automatically when current risk checks pass.'}</p>
+              {currentConfirmation.environment === 'live' && mode.exchange_target === 'testnet' ? (
+                <p className="mt-1 text-sm">Binance Spot Testnet uses virtual funds.</p>
+              ) : null}
+              {currentConfirmation.environment === 'live' && mode.exchange_target === 'production' ? (
+                <p className="mt-1 text-sm">Approved buys and automatic exits use your Binance Spot account.</p>
+              ) : null}
               <label className="mt-4 flex items-start gap-2 text-sm">
                 <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} className="mt-0.5 size-4 accent-amber-700 focus-visible:outline-2 focus-visible:outline-offset-2" />
                 <span>I understand and confirm this change.</span>

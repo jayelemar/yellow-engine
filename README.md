@@ -2,7 +2,7 @@
 
 A local-first, single-owner Binance Spot trading application. The initial release is designed for personal use, with a modular architecture that can support a future private deployment.
 
-**Phase 7 is ready for owner acceptance.** The previous accepted milestone is Phase 6, documented in the [entry risk reference](docs/entry-risk.md).
+**Phase 7 is merged into development.** Phase 8 adds the Binance Spot connection and the owner-approved Live Manual workflow. [Live Manual reference](docs/live-execution.md)
 
 The [Paper execution reference](docs/paper-execution.md) covers Paper Manual approvals, Paper Automated entries, automatic exits, capital adjustments, the journal, and historical replay.
 

@@ -639,14 +639,16 @@ class OpportunityPublisher:
                 }
 
             decisions = assess_current_proposals(status)
-            recovered = assess_protection(
-                now,
-                status.policy,
-                status.account,
-                status.protection,
-                mode.environment,
-                clear_elapsed=True,
-            )
+            recovered = status.protection
+            if mode.environment == Environment.PAPER:
+                recovered = assess_protection(
+                    now,
+                    status.policy,
+                    status.account,
+                    status.protection,
+                    mode.environment,
+                    clear_elapsed=True,
+                )
             if (recovered.day, recovered.week) != (
                 status.protection.day,
                 status.protection.week,

@@ -262,7 +262,7 @@ async def candidates(
             ),
         )
         .where(
-            signals.c.environment == Environment.PAPER,
+            signals.c.environment == mode.environment,
             signals.c.evaluation_identity == identity,
             signals.c.state == State.READY,
             signals.c.operation_mode == mode.operation_mode,

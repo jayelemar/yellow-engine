@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Literal
 
 import structlog
 from app.api.auth import (
@@ -8,8 +8,10 @@ from app.api.auth import (
     require_browser_origin,
     require_owner,
 )
+from app.core.config import settings
 from app.db.database import engine
 from app.services.auth import SessionAccess
+from app.services.live_store import mode_evidence
 from app.services.passwords import MAX_PASSWORD_LENGTH
 from app.services.trading import Environment, OperationMode, TradingSettings
 from app.services.trading_modes import (
@@ -20,9 +22,18 @@ from app.services.trading_modes import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, StrictBool
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 router = APIRouter(prefix="/api/trading-mode")
-mode_service = TradingModeService(engine, require_paper_api_lease=True)
+
+
+async def reconcile_mode(db: AsyncConnection, environment: Environment):
+    return await mode_evidence(db, settings.binance_spot_target, environment)
+
+
+mode_service = TradingModeService(
+    engine, reconcile=reconcile_mode, require_paper_api_lease=True
+)
 logger = structlog.get_logger(__name__)
 STATE_ERRORS = (*STORE_ERRORS, ValueError)
 MODE_ERRORS = {
@@ -66,6 +77,22 @@ class ModeChangeRequest(BaseModel):
     ) = None
 
 
+class ModeResponse(BaseModel):
+    environment: Environment
+    operation_mode: OperationMode
+    revision: AwareDatetime
+    exchange_target: Literal["disabled", "production", "testnet"]
+
+    @classmethod
+    def current(cls, state: TradingModeState) -> "ModeResponse":
+        return cls(
+            environment=state.environment,
+            operation_mode=state.operation_mode,
+            revision=state.revision,
+            exchange_target=settings.binance_spot_target,
+        )
+
+
 def _unavailable(request: Request) -> HTTPException:
     logger.warning(
         "trading_mode_unavailable", correlation_id=str(request.state.correlation_id)
@@ -81,9 +108,9 @@ async def initialize_trading_mode() -> None:
 
 
 @router.get("", dependencies=[Depends(require_owner)])
-async def get_mode(request: Request) -> TradingModeState:
+async def get_mode(request: Request) -> ModeResponse:
     try:
-        return await mode_service.read()
+        return ModeResponse.current(await mode_service.read())
     except STATE_ERRORS:
         raise _unavailable(request) from None
 
@@ -91,12 +118,12 @@ async def get_mode(request: Request) -> TradingModeState:
 @router.post("", dependencies=[Depends(require_browser_origin)])
 async def change_mode(
     request: Request, access: Annotated[SessionAccess, Depends(require_owner)]
-) -> TradingModeState:
+) -> ModeResponse:
     change = await read_owner_json(
         request, ModeChangeRequest, invalid_detail="Invalid trading mode request."
     )
     try:
-        return await mode_service.change(
+        state = await mode_service.change(
             TradingSettings(change.environment, change.operation_mode),
             change.expected_revision,
             confirmed=change.confirmed,
@@ -106,6 +133,7 @@ async def change_mode(
             actor_id=access.owner_id,
             correlation_id=request.state.correlation_id,
         )
+        return ModeResponse.current(state)
     except ModeDenied as denied:
         code, detail = MODE_ERRORS[denied.reason]
         headers = (

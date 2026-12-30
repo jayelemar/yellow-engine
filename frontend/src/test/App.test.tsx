@@ -58,6 +58,150 @@ describe('Application routing', () => {
     expect(screen.getByRole('link', { name: 'Market Scanner' })).toHaveAttribute('data-active')
   })
 
+  it('shows the Testnet target and submits a buy only after the owner approves the reviewed terms', async () => {
+    let statusAvailable = true
+    const candidate = { signal_id: '17', symbol: 'ETHUSDT', strategy: 'breakout' }
+    const sizing = {
+      entry_limit: '101', quantity: '0.25', buy_cost: '25.27525', entry_fee: '0.02525',
+      stop: '98', target: '107', target_fee: '0.02675', stop_fee: '0.0245',
+      gross_target: '1.5', net_target: '1.448', stop_loss: '0.79975',
+      reward_risk: '1.81', spread_bps: '2', slippage_bps: '5',
+    }
+    fetchMock.mockImplementation(async (input) => {
+      switch (String(input)) {
+        case '/api/trading-mode':
+          return Response.json({ environment: 'live', operation_mode: 'manual', revision: 'r1', exchange_target: 'testnet' })
+        case '/api/live':
+          return statusAvailable
+            ? Response.json({ target: 'testnet', reason: null, available_usdt: '1000', candidates: [candidate], trades: [] })
+            : new Response(null, { status: 503 })
+        case '/api/live/review':
+          return Response.json({
+            ...candidate, sizing, revision: 'proposal', mode_revision: 'r1', target: 'testnet',
+            expires_at: new Date(Date.now() + 30_000).toISOString(),
+          })
+        case '/api/live/decision':
+          return Response.json({ trade_id: 'fixture-trade' })
+        default:
+          return session()
+      }
+    })
+    const user = userEvent.setup()
+    renderApp('/dashboard')
+    expect(await screen.findByText('TESTNET · VIRTUAL FUNDS')).toBeVisible()
+    await user.click(await screen.findByRole('button', { name: 'Review ETHUSDT' }))
+    expect(await screen.findByText('25.27525 USDT')).toBeVisible()
+    statusAvailable = false
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    expect(await screen.findByText('Live exchange status is unavailable.')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Approve Testnet buy' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Reject buy' })).toBeDisabled()
+    expect(fetchMock.mock.calls.some(([path]) => path === '/api/live/decision')).toBe(false)
+    statusAvailable = true
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')))
+    await user.click(screen.getByRole('button', { name: 'Approve Testnet buy' }))
+    const decision = fetchMock.mock.calls.find(([path]) => path === '/api/live/decision')
+    expect(decision?.[1]?.body).toBe(JSON.stringify({ signal_id: '17', revision: 'proposal', approve: true }))
+    expect(await screen.findByText(/Decision recorded/)).toBeVisible()
+  })
+
+  it('distinguishes an unavailable first Live status read from loading', async () => {
+    let complete: (response: Response) => void = () => undefined
+    fetchMock.mockImplementation(async input => {
+      if (input === '/api/trading-mode') return Response.json({
+        environment: 'live', operation_mode: 'manual', revision: 'r1', exchange_target: 'testnet',
+      })
+      if (input === '/api/live') return new Promise(resolve => { complete = resolve })
+      return session()
+    })
+    renderApp('/dashboard')
+    expect(await screen.findByText('Waiting for Binance account status.')).toBeVisible()
+    await act(async () => complete(new Response(null, { status: 503 })))
+    expect(await screen.findByText('Live exchange status is unavailable.')).toBeVisible()
+    expect(screen.queryByText('Waiting for Binance account status.')).toBeNull()
+    expect(screen.queryByText('The displayed exchange status has expired.')).toBeNull()
+  })
+
+  it.each([
+    ['paper', 'funding'], ['live', 'open'], ['live', 'residual'], ['paper', 'residual'],
+  ] as const)('submits an explicit Binance reconciliation in %s for %s', async (environment, status) => {
+    const funding = status === 'funding'
+    const path = funding ? '/api/live/funding' : '/api/live/recovery'
+    const trade = {
+      id: 'trade-7', symbol: 'BTCUSDT', status, protection: 'none',
+      alert: 'live_protection_unavailable', quantity: '1', average_entry: '100',
+      stop: '95', target: '110', residual_value: null, proceeds: '0', realized: '0',
+      extended: false, fills: [],
+    }
+    fetchMock.mockImplementation(async input => {
+      switch (String(input)) {
+        case '/api/trading-mode':
+          return Response.json({ environment, operation_mode: 'manual', revision: 'r2', exchange_target: 'testnet' })
+        case '/api/live':
+          return Response.json({
+            target: 'testnet', candidates: [],
+            reason: funding ? 'live_manual_required' : 'live_balances_unreconciled',
+            available_usdt: funding ? null : '1000',
+            funding_increase_usdt: funding ? '25.12500000' : null,
+            trades: status === 'open' ? [trade] : [],
+            residuals: status === 'residual' ? [trade] : [],
+          })
+        case path:
+          return new Response(null, { status: 204 })
+        default:
+          return session()
+      }
+    })
+    const user = userEvent.setup()
+    renderApp('/dashboard')
+    const button = await screen.findByRole('button', {
+      name: funding ? 'Confirm 25.125 USDT funding' : 'Reconcile Binance sale',
+    })
+    expect(fetchMock.mock.calls.some(([input]) => input === path)).toBe(false)
+    if (!funding) {
+      expect(button).toBeDisabled()
+      await user.type(screen.getByLabelText('Binance order ID'), '9123456789123456789')
+    }
+    await user.click(button)
+    expect(await screen.findByText(funding ? /USDT funding recorded/ : /Binance sale was reconciled/)).toBeVisible()
+    expect(fetchMock.mock.calls.find(([input]) => input === path)?.[1]).toMatchObject({
+      method: 'POST', credentials: 'same-origin',
+      body: JSON.stringify({
+        target: 'testnet', mode_revision: 'r2',
+        ...(funding ? { amount_usdt: '25.12500000', confirmed: true } : { trade_id: 'trade-7', order_id: '9123456789123456789' }),
+      }),
+    })
+  })
+
+  it('pages retained residuals in the journal', async () => {
+    const residual = {
+      id: 'first', symbol: 'BTCUSDT', status: 'residual', protection: 'none',
+      alert: null, quantity: '0.001', average_entry: '100', stop: null, target: null,
+      residual_value: '0.10', proceeds: '10', realized: '1', extended: false, fills: [],
+    }
+    fetchMock.mockImplementation(async input => {
+      if (input === '/api/trading-mode') return Response.json({
+        environment: 'live', operation_mode: 'manual', revision: 'r1', exchange_target: 'testnet',
+      })
+      if (input === '/api/live' || input === '/api/live?residual_before=first') {
+        const firstPage = input === '/api/live'
+        return Response.json({
+          target: 'testnet', reason: null, candidates: [], trades: [],
+          residuals: [firstPage ? residual : { ...residual, id: 'second', symbol: 'ETHUSDT' }],
+          next_residual_before: firstPage ? 'first' : null,
+        })
+      }
+      return session()
+    })
+    const user = userEvent.setup()
+    renderApp('/journal')
+    expect(await screen.findByRole('heading', { name: 'BTCUSDT · residual' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Older residuals' }))
+    expect(await screen.findByRole('heading', { name: 'ETHUSDT · residual' })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Newer residuals' }))
+    expect(await screen.findByRole('heading', { name: 'BTCUSDT · residual' })).toBeVisible()
+  })
+
   it('updates the Paper portfolio total and target distance with the current mark', async () => {
     const at = new Date().toISOString()
     let moved = false

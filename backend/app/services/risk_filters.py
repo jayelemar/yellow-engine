@@ -19,6 +19,7 @@ class EntryIntent(StrEnum):
     PRICED_BUY = "priced_buy"
     MARKET_BUY = "market_buy"
     MARKET_SELL = "market_sell"
+    PRICED_SELL = "priced_sell"
 
 
 class FilterInput(BaseModel):
@@ -107,6 +108,7 @@ class SpotRules(FilterInput):
     market_quantity: Lot | None = None
     notionals: tuple[Notional, ...]
     bands: tuple[PriceBand, ...] = ()
+    sell_bands: tuple[PriceBand, ...] = ()
     max_orders: Annotated[int, Field(ge=1)] | None = None
     max_exchange_orders: Annotated[int, Field(ge=1)] | None = None
     max_position: Value | None = None
@@ -134,6 +136,8 @@ class SpotRules(FilterInput):
     def reference_windows(self, intent: EntryIntent) -> tuple[int, ...]:
         if intent == EntryIntent.PRICED_BUY:
             return tuple(band.minutes for band in self.bands)
+        if intent == EntryIntent.PRICED_SELL:
+            return tuple(band.minutes for band in self.sell_bands)
         return tuple(
             limit.minutes
             for limit in self.notionals
@@ -215,7 +219,11 @@ def _lot(row: dict, prefix: str, step: str) -> Lot:
 
 
 def parse_spot_rules(
-    symbol: dict, exchange_filters: list, observed_at: datetime
+    symbol: dict,
+    exchange_filters: list,
+    observed_at: datetime,
+    *,
+    require_sell_bands: bool = False,
 ) -> SpotRules:
     rows = {}
     for row in symbol["filters"] + exchange_filters:
@@ -268,12 +276,23 @@ def parse_spot_rules(
                 minutes=_integer(row["avgPriceMins"]),
             )
         )
-    bands = []
-    for kind, lower, upper in (
-        ("PERCENT_PRICE", "multiplierDown", "multiplierUp"),
-        ("PERCENT_PRICE_BY_SIDE", "bidMultiplierDown", "bidMultiplierUp"),
-    ):
-        if (row := rows.get(kind)) is not None:
+
+    def percent_bands(side: str) -> tuple[PriceBand, ...]:
+        bands = []
+        for kind, lower, upper in (
+            ("PERCENT_PRICE", "multiplierDown", "multiplierUp"),
+            ("PERCENT_PRICE_BY_SIDE", f"{side}MultiplierDown", f"{side}MultiplierUp"),
+        ):
+            row = rows.get(kind)
+            if row is None:
+                continue
+            if (
+                side == "ask"
+                and not require_sell_bands
+                and lower not in row
+                and upper not in row
+            ):
+                continue
             band = PriceBand(
                 lower=_number(row[lower]),
                 upper=_number(row[upper]),
@@ -282,6 +301,8 @@ def parse_spot_rules(
             if band.lower > band.upper:
                 raise ValueError("Invalid Binance price band")
             bands.append(band)
+        return tuple(bands)
+
     market_lot = rows.get("MARKET_LOT_SIZE")
     orders = rows.get("MAX_NUM_ORDERS")
     exchange_orders = rows.get("EXCHANGE_MAX_NUM_ORDERS")
@@ -299,7 +320,8 @@ def parse_spot_rules(
         quantity=_lot(rows["LOT_SIZE"], "Qty", "stepSize"),
         market_quantity=_lot(market_lot, "Qty", "stepSize") if market_lot else None,
         notionals=tuple(notionals),
-        bands=tuple(bands),
+        bands=percent_bands("bid"),
+        sell_bands=percent_bands("ask"),
         max_orders=_integer(orders["maxNumOrders"]) if orders else None,
         max_exchange_orders=_integer(exchange_orders["maxNumOrders"])
         if exchange_orders
@@ -333,7 +355,10 @@ def filter_size(
                 D(count) if count is not None else None,
                 D(limit),
             )
-    if rules.max_position is not None and intent != EntryIntent.MARKET_SELL:
+    if rules.max_position is not None and intent in (
+        EntryIntent.PRICED_BUY,
+        EntryIntent.MARKET_BUY,
+    ):
         if symbol_exposure is None:
             return None, FilterFailure(
                 "exchange_position_evidence_unavailable", limit=rules.max_position
@@ -349,7 +374,9 @@ def filter_size(
             )
         references[minutes] = reference
     if not market:
-        for band in rules.bands:
+        for band in (
+            rules.sell_bands if intent == EntryIntent.PRICED_SELL else rules.bands
+        ):
             lower = band.lower * references[band.minutes]
             upper = band.upper * references[band.minutes]
             if price < lower:

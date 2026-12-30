@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     app_debug: bool = False
     app_host: str = "127.0.0.1"
     app_port: int = Field(default=8000, ge=1, le=65535)
+    binance_spot_target: Literal["disabled", "testnet", "production"] = "disabled"
+    binance_testnet_api_key: SecretStr | None = None
+    binance_testnet_api_secret: SecretStr | None = None
+    binance_spot_api_key: SecretStr | None = None
+    binance_spot_api_secret: SecretStr | None = None
 
 
 @lru_cache
