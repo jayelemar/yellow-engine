@@ -488,7 +488,7 @@ def evaluate_entry(
     rules: SpotRules | None,
 ) -> Decision:
     reasons = list(entry_reasons(now, environment, policy, account, market, protection))
-    if proposal.intent == EntryIntent.MARKET_SELL:
+    if proposal.intent in (EntryIntent.MARKET_SELL, EntryIntent.PRICED_SELL):
         reasons.append(Reason(code="exchange_intent_unavailable"))
     if not proposal.ready or now >= proposal.expires_at:
         reasons.append(Reason(code="proposal_not_current"))

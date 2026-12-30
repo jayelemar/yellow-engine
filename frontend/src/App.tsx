@@ -3,6 +3,7 @@ import { Navigate, Route, Routes, useLocation } from 'react-router'
 import { Button } from '@/components/ui/button'
 import { RiskPanel } from '@/components/RiskPanel'
 import { PaperPanel } from '@/components/PaperPanel'
+import { LivePanel } from '@/components/LivePanel'
 import { useOwnerSession } from '@/hooks/use-owner-session'
 import AppLayout from './components/layout/AppLayout'
 import MarketScannerPage from './pages/MarketScannerPage'
@@ -55,6 +56,7 @@ function App() {
             <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
               <h1 className="text-3xl font-semibold tracking-tight">Dashboard</h1>
               <PaperPanel view="dashboard" onSessionExpired={recheckExpiredSession} />
+              <LivePanel onSessionExpired={recheckExpiredSession} />
               <RiskPanel onSessionExpired={recheckExpiredSession} />
             </section>
           }
@@ -71,6 +73,7 @@ function App() {
             <section className="mx-auto flex w-full max-w-6xl flex-col gap-6">
               <h1 className="text-3xl font-semibold tracking-tight">Trading Journal</h1>
               <PaperPanel view="journal" onSessionExpired={recheckExpiredSession} />
+              <LivePanel view="journal" onSessionExpired={recheckExpiredSession} />
             </section>
           }
         />

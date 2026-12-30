@@ -6,6 +6,8 @@ from app.core.logging import configure_logging
 from app.core.market_constants import MARKET_SETTINGS
 from app.db.database import engine
 from app.services.binance_market import BinanceMarketClient
+from app.services.binance_spot import SpotClient
+from app.services.live_worker import run_live_worker
 from app.services.market_worker import MarketWorker
 
 
@@ -18,8 +20,15 @@ async def run_worker() -> None:
     )
 
     client = BinanceMarketClient()
+    spot = SpotClient.configured(settings)
     try:
-        await MarketWorker(client, MARKET_SETTINGS).run(engine)
+        market = MarketWorker(client, MARKET_SETTINGS)
+        if spot is None:
+            await market.run(engine)
+        else:
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(market.run(engine))
+                tasks.create_task(run_live_worker(engine, spot))
     finally:
         try:
             await client.close()

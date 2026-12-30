@@ -6,6 +6,7 @@ import structlog
 from app.api.auth import log_denial, prepare_request
 from app.api.auth import router as auth_router
 from app.api.health import router as health_router
+from app.api.live import router as live_router
 from app.api.market_data import router as market_data_router
 from app.api.opportunities import router as opportunities_router
 from app.api.paper import router as paper_router
@@ -82,3 +83,4 @@ app.include_router(market_data_router)
 app.include_router(opportunities_router)
 app.include_router(risk_router)
 app.include_router(paper_router)
+app.include_router(live_router)

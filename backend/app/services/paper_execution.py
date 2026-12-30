@@ -451,6 +451,7 @@ def _latch_triggers(
     context: ExitContext,
     captured_at: datetime,
     defensive_at: datetime | None,
+    trigger_stop_from_bid: bool,
 ) -> PaperPosition:
     pending = position.exit_pending
     trigger_bid = position.trigger_bid
@@ -468,7 +469,7 @@ def _latch_triggers(
         if defensive_at is not None and observation.at >= defensive_at:
             break
         checked = observation.sequence
-        if observation.bid <= position.stop:
+        if trigger_stop_from_bid and observation.bid <= position.stop:
             pending, trigger_bid = "paper_stop_loss", observation
             break
         if observation.bid >= position.target:
@@ -500,10 +501,13 @@ def evaluate_exit(
     max_spread: Decimal,
     extensions: bool,
     captured_at: datetime | None = None,
+    trigger_stop_from_bid: bool = True,
 ) -> ExitAction:
     previous = position
     defensive_at = _defensive_close(position, context, now)
-    position = _latch_triggers(position, context, captured_at or now, defensive_at)
+    position = _latch_triggers(
+        position, context, captured_at or now, defensive_at, trigger_stop_from_bid
+    )
     if not book or not book.fresh(now):
         return ExitAction(reason="paper_exit_quote_unavailable", position=position)
     if position.mark_at and book.observed_at < position.mark_at:
@@ -553,7 +557,7 @@ def evaluate_exit(
         book.spread_bps is not None and book.spread_bps >= 2 * max_spread
     )
     if position.dust is None and position.exit_pending is None:
-        if bid <= position.stop:
+        if trigger_stop_from_bid and bid <= position.stop:
             position = position.model_copy(update={"exit_pending": "paper_stop_loss"})
         elif bid >= position.target:
             position = position.model_copy(update={"exit_pending": "paper_take_profit"})
@@ -573,7 +577,7 @@ def evaluate_exit(
         missing = ()
         if position.dust:
             trigger = "paper_residual_exit"
-        elif bid <= position.stop:
+        elif trigger_stop_from_bid and bid <= position.stop:
             trigger = "paper_stop_loss"
         elif severe:
             trigger = "paper_emergency_exit"

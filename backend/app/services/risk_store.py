@@ -16,6 +16,7 @@ from app.models.schema import (
     risk_settings,
 )
 from app.services.audit import append_audit
+from app.services.live_account import risk_account as live_risk_account
 from app.services.market_store import WORKER_STALE_AFTER
 from app.services.paper_account import reconciled_account
 from app.services.risk_engine import (
@@ -144,7 +145,9 @@ async def configured_account(
     revision: int,
     now: datetime,
 ) -> tuple[Account | None, dict[str, Decimal], bool]:
-    if mode.environment != Environment.PAPER or policy.opening_usdt is None:
+    if mode.environment == Environment.LIVE:
+        return await live_risk_account(db, policy, now), {}, True
+    if policy.opening_usdt is None:
         return None, {}, True
     paper, exposure, integrity = await reconciled_account(db, policy, now)
     if paper is not None:
@@ -433,6 +436,30 @@ async def published_proposal_decisions(
             )
         )
     ).scalar_one()
+
+
+async def record_loss_window_recovery(
+    db: AsyncConnection,
+    mode: TradingModeState,
+    protection: Protection,
+    actor_id: int,
+    correlation_id: UUID,
+) -> None:
+    """Record recovery under the risk settings lock for the approved entry."""
+    recovered = protection.model_dump(mode="json")
+    await db.execute(
+        risk_control.update()
+        .where(risk_control.c.environment == mode.environment)
+        .values(protection=recovered)
+    )
+    await record_risk_event(
+        db,
+        mode,
+        "entry_risk_loss_windows_recovered",
+        {"protection": recovered},
+        actor_id=actor_id,
+        correlation_id=correlation_id,
+    )
 
 
 async def change_policy(
