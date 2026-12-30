@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from app.services.market_ingestion import Trade
 
 WORKER_LOCK = 51731904
+PAPER_PUBLICATION_LOCK = 51731906
 WORKER_STALE_AFTER = timedelta(seconds=15)
 PAIR_STALE_AFTER = timedelta(seconds=30)
 ConnectionState = Literal["starting", "connected", "reconnecting", "stale"]
@@ -66,6 +67,52 @@ def epoch_ms(value: datetime) -> int:
     return int(value.timestamp() * 1000)
 
 
+async def lease_tenures(db: AsyncConnection, keys: tuple[int, ...]) -> dict[int, str]:
+    owners = await db.execute(
+        text("""
+                SELECT locks.objid, locks.pid, activity.backend_start
+                FROM pg_locks AS locks
+                JOIN pg_stat_activity AS activity ON activity.pid = locks.pid
+                WHERE locks.locktype = 'advisory' AND locks.granted
+                  AND locks.mode = 'ExclusiveLock'
+                  AND locks.database = (SELECT oid FROM pg_database
+                                        WHERE datname = current_database())
+                  AND locks.classid = 0 AND locks.objid = ANY(CAST(:keys AS oid[]))
+                  AND locks.objsubid = 1
+            """),
+        {"keys": list(keys)},
+    )
+    return {
+        owner.objid: f"{owner.pid}:{owner.backend_start.astimezone(UTC).isoformat()}"
+        for owner in owners
+        if owner.backend_start is not None
+    }
+
+
+async def lease_tenure(db: AsyncConnection, key: int) -> str | None:
+    return (await lease_tenures(db, (key,))).get(key)
+
+
+async def lock_paper_publication(db: AsyncConnection) -> bool:
+    return bool(
+        await db.scalar(
+            text("SELECT pg_try_advisory_xact_lock_shared(:key)"),
+            {"key": PAPER_PUBLICATION_LOCK},
+        )
+    )
+
+
+async def mark_reconnecting(db: AsyncConnection) -> None:
+    await db.execute(
+        market_worker_status.update()
+        .where(
+            market_worker_status.c.id == 1,
+            market_worker_status.c.connection == "connected",
+        )
+        .values(connection="reconnecting")
+    )
+
+
 @asynccontextmanager
 async def market_writer(engine: AsyncEngine) -> AsyncIterator[MarketWriter | None]:
     # Use the same physical connection for the lease and every worker write.
@@ -78,6 +125,9 @@ async def market_writer(engine: AsyncEngine) -> AsyncIterator[MarketWriter | Non
                         text("SELECT pg_try_advisory_lock(:key)"), {"key": WORKER_LOCK}
                     )
                 )
+                tenure = (
+                    await lease_tenure(connection, WORKER_LOCK) if acquired else None
+                )
         except BaseException:
             await connection.invalidate()
             raise
@@ -85,23 +135,19 @@ async def market_writer(engine: AsyncEngine) -> AsyncIterator[MarketWriter | Non
             yield None
             return
         try:
-            yield MarketWriter(connection)
+            if tenure is None:
+                raise OSError("Market writer lease identity is unavailable")
+            yield MarketWriter(connection, tenure)
         finally:
             if not connection.invalidated:
-                try:
-                    async with connection.begin():
-                        await connection.execute(
-                            text("SELECT pg_advisory_unlock(:key)"),
-                            {"key": WORKER_LOCK},
-                        )
-                except BaseException:
-                    await connection.invalidate()
-                    raise
+                # Every acquisition must have a different physical session.
+                await connection.invalidate()
 
 
 class MarketWriter:
-    def __init__(self, connection: AsyncConnection) -> None:
+    def __init__(self, connection: AsyncConnection, tenure: str | None = None) -> None:
         self.connection = connection
+        self.tenure = tenure
         self.lock = Lock()
 
     @asynccontextmanager
@@ -109,14 +155,56 @@ class MarketWriter:
         self, *, repeatable_read: bool = False
     ) -> AsyncIterator[AsyncConnection]:
         async with self.lock:
-            if self.connection.invalidated:
-                raise OSError("Market data writer connection lost")
-            async with self.connection.begin():
-                if repeatable_read:
-                    await self.connection.execute(
-                        text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            async with self._transaction(repeatable_read=repeatable_read) as db:
+                yield db
+
+    @asynccontextmanager
+    async def _transaction(
+        self, *, repeatable_read: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
+        if self.connection.invalidated:
+            raise OSError("Market data writer connection lost")
+        async with self.connection.begin():
+            if repeatable_read:
+                await self.connection.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                )
+            yield self.connection
+
+    @asynccontextmanager
+    async def status_transaction(
+        self, *, repeatable_read: bool, still_connected: Callable[[], bool] | None
+    ) -> AsyncIterator[AsyncConnection]:
+        if still_connected is None:
+            async with self.transaction(repeatable_read=repeatable_read) as db:
+                yield db
+            return
+        async with self.lock:
+            try:
+                # The session lock spans publication commit and any correction.
+                async with self._transaction() as db:
+                    await db.execute(
+                        text("SELECT pg_advisory_lock(:key)"),
+                        {"key": PAPER_PUBLICATION_LOCK},
                     )
-                yield self.connection
+                async with self._transaction(repeatable_read=repeatable_read) as db:
+                    yield db
+                if not still_connected():
+                    async with self._transaction() as db:
+                        await mark_reconnecting(db)
+                async with self._transaction() as db:
+                    await db.execute(
+                        text("SELECT pg_advisory_unlock(:key)"),
+                        {"key": PAPER_PUBLICATION_LOCK},
+                    )
+            except BaseException:
+                if not self.connection.invalidated:
+                    await self.connection.invalidate()
+                raise
+
+    async def disconnect_status(self) -> None:
+        async with self.transaction() as db:
+            await mark_reconnecting(db)
 
     async def instruments(self, instruments: list[Instrument]) -> dict[str, int]:
         if not instruments:
@@ -324,8 +412,12 @@ class MarketWriter:
         trades: dict[int, dict[datetime, Trade]] | None = None,
         *,
         evaluate: Callable[[AsyncConnection], Awaitable[None]] | None = None,
+        still_connected: Callable[[], bool] | None = None,
     ) -> bool:
-        async with self.transaction(repeatable_read=evaluate is not None) as db:
+        async with self.status_transaction(
+            repeatable_read=evaluate is not None,
+            still_connected=still_connected if connection == "connected" else None,
+        ) as db:
             status = insert(market_worker_status).values(
                 id=1,
                 connection=connection,
@@ -353,6 +445,16 @@ class MarketWriter:
             if accepted is None:
                 return False
             if pairs:
+                pairs = [
+                    row
+                    | {
+                        "risk_evidence": row["risk_evidence"]
+                        | {"writer_tenure": self.tenure}
+                    }
+                    if row.get("risk_evidence") is not None
+                    else row
+                    for row in pairs
+                ]
                 pair_status = insert(market_pair_status)
                 await db.execute(
                     pair_status.on_conflict_do_update(
@@ -390,11 +492,20 @@ class MarketWriter:
                     if isinstance(error, DBAPIError):
                         if error.connection_invalidated:
                             raise
-                        if getattr(error.orig, "sqlstate", None) == "40001":
-                            return True
-                    structlog.get_logger(__name__).warning(
-                        "scanner_publication_failed", error_type=type(error).__name__
-                    )
+                    if (
+                        not isinstance(error, DBAPIError)
+                        or getattr(error.orig, "sqlstate", None) != "40001"
+                    ):
+                        structlog.get_logger(__name__).warning(
+                            "scanner_publication_failed",
+                            error_type=type(error).__name__,
+                        )
+            if (
+                connection == "connected"
+                and still_connected is not None
+                and not still_connected()
+            ):
+                await mark_reconnecting(db)
         return True
 
 

@@ -524,6 +524,8 @@ async def test_runtime_permissions_audit_and_environment_policies(databases):
         await connection.execute(
             text(
                 "TRUNCATE orders, fills, risk_events, watchlist, market_instruments, "
+                "paper_approvals, paper_positions, paper_wallet, paper_journal, "
+                "paper_fill_allocations, "
                 "signals, trade_plans, positions, market_candles, "
                 "market_candle_progress, market_observations, "
                 "market_pair_status, market_universes, market_worker_status "

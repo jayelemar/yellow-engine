@@ -1,6 +1,7 @@
 from app.db.metadata import metadata
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Column,
     Date,
@@ -383,6 +384,95 @@ reports = scoped_table(
     Column("period_end", TIMESTAMP, nullable=False),
     Column("details", JSONB, nullable=False, server_default=EMPTY_OBJECT),
     CheckConstraint("period_end > period_start", name="period_order"),
+)
+
+paper_wallet = Table(
+    "paper_wallet",
+    metadata,
+    Column("environment", String(5), primary_key=True),
+    Column("revision", BigInteger, nullable=False),
+    Column("details", JSONB, nullable=False),
+    CheckConstraint("environment = 'paper'", name="paper_only"),
+)
+
+paper_approvals = Table(
+    "paper_approvals",
+    metadata,
+    Column("environment", String(5), primary_key=True),
+    Column("signal_id", BigInteger, primary_key=True),
+    Column("mode_revision", TIMESTAMP, nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    Column("state", String(12), nullable=False),
+    Column("expires_at", TIMESTAMP, nullable=False),
+    Column("terms", JSONB, nullable=False),
+    scoped_link("signal_id", "signals"),
+    CheckConstraint("environment = 'paper'", name="paper_only"),
+    CheckConstraint(
+        "state IN ('pending', 'expired', 'approved', 'rejected')", name="paper_state"
+    ),
+)
+
+paper_positions = Table(
+    "paper_positions",
+    metadata,
+    Column("environment", String(5), primary_key=True),
+    Column("position_id", BigInteger, primary_key=True),
+    Column("active", Boolean, nullable=False),
+    Column("details", JSONB, nullable=False),
+    scoped_link("position_id", "positions"),
+    CheckConstraint("environment = 'paper'", name="paper_only"),
+)
+Index(
+    "ix_paper_positions_one_active",
+    paper_positions.c.environment,
+    unique=True,
+    postgresql_where=paper_positions.c.active,
+)
+
+paper_journal = scoped_table(
+    "paper_journal",
+    operation_mode(),
+    Column("identity", String(160), nullable=False),
+    Column("kind", String(48), nullable=False),
+    Column("net_pnl", AMOUNT),
+    Column("details", JSONB, nullable=False),
+    UniqueConstraint("environment", "identity"),
+    CheckConstraint("environment = 'paper'", name="paper_only"),
+    valid_mode(),
+)
+
+paper_fill_allocations = Table(
+    "paper_fill_allocations",
+    metadata,
+    Column("environment", String(5), primary_key=True),
+    Column("fill_id", BigInteger, primary_key=True),
+    Column("position_id", BigInteger, primary_key=True),
+    Column("quantity", AMOUNT, nullable=False),
+    Column("gross", AMOUNT, nullable=False),
+    Column("fee", AMOUNT, nullable=False),
+    scoped_link("fill_id", "fills"),
+    scoped_link("position_id", "positions"),
+    CheckConstraint("environment = 'paper'", name="paper_only"),
+    CheckConstraint("quantity > 0 AND gross >= 0 AND fee >= 0", name="amounts"),
+)
+Index(
+    "ix_positions_exposure",
+    positions.c.environment,
+    positions.c.id,
+    postgresql_where=text("quantity > 0 OR closed_at IS NULL"),
+)
+Index(
+    "ix_orders_unresolved",
+    orders.c.environment,
+    orders.c.id,
+    postgresql_where=text(
+        "state NOT IN ('filled','canceled','cancelled','rejected','expired')"
+    ),
+)
+Index(
+    "ix_paper_journal_pnl",
+    paper_journal.c.created_at,
+    postgresql_where=paper_journal.c.net_pnl.is_not(None),
 )
 
 audit_events = Table(

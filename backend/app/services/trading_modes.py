@@ -1,13 +1,15 @@
-from asyncio import Lock, timeout
+from asyncio import Lock, sleep, timeout
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
 from uuid import UUID, uuid4
 
+import structlog
 from app.models.schema import app_settings, orders, positions
 from app.services.audit import append_audit
 from app.services.auth import AuthResult, AuthService
+from app.services.market_store import lease_tenure
 from app.services.trading import (
     Environment,
     OperationMode,
@@ -15,11 +17,13 @@ from app.services.trading import (
     set_trading_environment,
 )
 from sqlalchemy import exists, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 TERMINAL_ORDERS = ("filled", "canceled", "cancelled", "rejected", "expired")
 KNOWN_ACTIVE_ORDERS = ("new", "open", "partially_filled")
 STARTUP_RESET_TIMEOUT_SECONDS = 2
+PAPER_API_LEASE = 51731905
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,7 @@ class Denial(StrEnum):
     PASSWORD_INVALID = "password_invalid"
     PASSWORD_THROTTLED = "password_throttled"
     INVALID_SESSION = "invalid_session"
+    PAPER_AUTOMATION_UNAVAILABLE = "paper_automation_unavailable"
     UNRESOLVED = "reconciliation_unresolved"
     OPEN_POSITIONS = "open_positions"
     PENDING_ORDERS = "pending_orders"
@@ -139,6 +144,55 @@ async def _write_state(
     return TradingModeState(target.environment, target.operation_mode, revision)
 
 
+async def reset_operation_mode(connection: AsyncConnection) -> None:
+    previous = await read_mode_state(connection, for_write=True)
+    if previous.operation_mode == OperationMode.AUTOMATED:
+        target = TradingSettings(previous.environment, OperationMode.MANUAL)
+        await _write_state(connection, target)
+        await audit_mode(connection, previous, target, uuid4())
+
+
+async def paper_api_ready(db: AsyncConnection) -> bool:
+    # Call with the mode row locked to observe readiness after the reset commits.
+    return await lease_tenure(db, PAPER_API_LEASE) is not None
+
+
+async def maintain_paper_api_lease(database: AsyncEngine) -> None:
+    while True:
+        try:
+            async with database.connect() as db:
+                acquired = False
+                try:
+                    async with db.begin():
+                        await db.execute(text("SET LOCAL lock_timeout = '1s'"))
+                        mode = await read_mode_state(db, lock=False)
+                        if (
+                            mode.environment == Environment.PAPER
+                            and (await read_mode_state(db, for_write=True)).environment
+                            == Environment.PAPER
+                            and not await paper_api_ready(db)
+                        ):
+                            # Entry and mode changes also hold the settings row.
+                            await reset_operation_mode(db)
+                            acquired = bool(
+                                await db.scalar(
+                                    text("SELECT pg_try_advisory_lock(:key)"),
+                                    {"key": PAPER_API_LEASE},
+                                )
+                            )
+                    while acquired:
+                        await sleep(2)
+                        async with db.begin():
+                            await db.execute(text("SELECT 1"))
+                finally:
+                    if acquired and not db.invalidated:
+                        # A pooled session must never carry startup authorization.
+                        await db.invalidate()
+        except (OSError, SQLAlchemyError):
+            structlog.get_logger(__name__).warning("paper_api_lease_retry")
+        await sleep(1)
+
+
 class TradingModeService:
     def __init__(
         self,
@@ -148,11 +202,13 @@ class TradingModeService:
             [AsyncConnection, Environment], Awaitable[Reconciliation]
         ] = (reconcile_local),
         allow_live_automated: bool = False,
+        require_paper_api_lease: bool = False,
     ) -> None:
         self.database = database
         self.auth = AuthService(database)
         self.reconcile = reconcile
         self.allow_live_automated = allow_live_automated
+        self.require_paper_api_lease = require_paper_api_lease
         self._startup_lock = Lock()
         self._startup_pending = True
 
@@ -170,11 +226,7 @@ class TradingModeService:
     async def _reset(self) -> None:
         async with self.database.begin() as connection:
             await connection.execute(text("SET LOCAL lock_timeout = '1s'"))
-            previous = await read_mode_state(connection, for_write=True)
-            if previous.operation_mode == OperationMode.AUTOMATED:
-                target = TradingSettings(previous.environment, OperationMode.MANUAL)
-                await _write_state(connection, target)
-                await audit_mode(connection, previous, target, uuid4())
+            await reset_operation_mode(connection)
         self._startup_pending = False
 
     async def read(self) -> TradingModeState:
@@ -258,6 +310,13 @@ class TradingModeService:
             switching_environment or target.operation_mode == OperationMode.AUTOMATED
         ) and not confirmed:
             raise ModeDenied(Denial.CONFIRMATION_REQUIRED)
+        if (
+            self.require_paper_api_lease
+            and target.environment == Environment.PAPER
+            and target.operation_mode == OperationMode.AUTOMATED
+            and not await paper_api_ready(connection)
+        ):
+            raise ModeDenied(Denial.PAPER_AUTOMATION_UNAVAILABLE)
 
         await self._check_reconciliation(
             connection, previous.environment, switching_environment

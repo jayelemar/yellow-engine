@@ -1,6 +1,8 @@
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Context, Decimal, InvalidOperation, localcontext
+from heapq import nlargest, nsmallest
+from itertools import chain
 from typing import Self
 
 from app.core.market_constants import REQUIRED_BASES, MarketSettings
@@ -230,6 +232,23 @@ class BookMeasures:
     bid: Decimal | None = None
     ask: Decimal | None = None
     below_depth_floor: bool | None = None
+    bid_window_complete: bool = False
+    ask_window_complete: bool = False
+
+
+def sufficient_liquidity(
+    spread: Decimal | None,
+    bid_depth: Decimal | None,
+    ask_depth: Decimal | None,
+    settings: MarketSettings,
+) -> bool:
+    return (
+        spread is not None
+        and 0 <= spread <= settings.max_spread_bps
+        and bid_depth is not None
+        and ask_depth is not None
+        and min(bid_depth, ask_depth) >= settings.min_depth
+    )
 
 
 def _levels(raw: object) -> dict[Decimal, Decimal]:
@@ -284,6 +303,7 @@ class Book:
         buffered: Iterable[Mapping[str, object]],
         *,
         depth_limit: int | None = None,
+        on_update: Callable[[Self, Mapping[str, object]], None] | None = None,
     ) -> Self:
         """Replay events collected in arrival order on one connection.
 
@@ -303,9 +323,9 @@ class Book:
             raise BookGap("invalid buffered Binance depth update") from exc
         if book.last_update_id < first_update_id:
             raise BookGap("Binance depth snapshot precedes the stream buffer")
-        book.apply(first)
-        for event in events:
-            book.apply(event)
+        for event in chain((first,), events):
+            if book.apply(event) and on_update is not None:
+                on_update(book, event)
         return book
 
     def apply(self, raw: Mapping[str, object]) -> bool:
@@ -338,6 +358,52 @@ class Book:
         self.last_update_id = last
         return True
 
+    def executable_levels(
+        self, limit: int
+    ) -> tuple[
+        tuple[tuple[Decimal, Decimal], ...], tuple[tuple[Decimal, Decimal], ...]
+    ]:
+        bids = tuple(
+            nlargest(
+                limit,
+                (
+                    row
+                    for row in self._bids.items()
+                    if self._bid_floor is None or row[0] >= self._bid_floor
+                ),
+            )
+        )
+        asks = tuple(
+            nsmallest(
+                limit,
+                (
+                    row
+                    for row in self._asks.items()
+                    if self._ask_ceiling is None or row[0] <= self._ask_ceiling
+                ),
+            )
+        )
+        return bids, asks
+
+    def executable_bid(self) -> Decimal | None:
+        bid = max(self._bids, default=None)
+        ask = min(self._asks, default=None)
+        if (
+            self._valid
+            and bid is not None
+            and (self._bid_floor is None or self._bid_floor <= bid)
+            and (
+                (ask is None and self._ask_ceiling is None)
+                or (
+                    ask is not None
+                    and bid < ask
+                    and (self._ask_ceiling is None or self._ask_ceiling >= ask)
+                )
+            )
+        ):
+            return bid
+        return None
+
     def measure(self, settings: MarketSettings) -> BookMeasures:
         if not self._valid:
             return BookMeasures(reason="book_gap")
@@ -351,6 +417,8 @@ class Book:
                 ask_depth=ZERO if empty_ask else None,
                 reason="book_missing",
                 below_depth_floor=True,
+                bid_window_complete=empty_bid,
+                ask_window_complete=empty_ask,
             )
         if (self._bid_floor is not None and (bid is None or bid < self._bid_floor)) or (
             self._ask_ceiling is not None and (ask is None or ask > self._ask_ceiling)
@@ -411,4 +479,6 @@ class Book:
             bid,
             ask,
             low_depth if depth_known else None,
+            bid_window_complete,
+            ask_window_complete,
         )

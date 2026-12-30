@@ -1,4 +1,6 @@
 import asyncio
+from collections import deque
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
 from typing import NoReturn
@@ -6,7 +8,12 @@ from typing import NoReturn
 import structlog
 from app.core.market_constants import MarketSettings
 from app.services.binance_market import BinanceMarketClient, MarketDataError
-from app.services.market_ingestion import METADATA_STALE_AFTER, LivePair, MarketFeed
+from app.services.market_ingestion import (
+    METADATA_STALE_AFTER,
+    LivePair,
+    MarketFeed,
+    execution_snapshot,
+)
 from app.services.market_rules import Instrument
 from app.services.market_selection import discover_universe
 from app.services.market_store import (
@@ -16,8 +23,13 @@ from app.services.market_store import (
     market_writer,
 )
 from app.services.opportunity_store import OpportunityPublisher
+from app.services.paper_account import exposed_instruments
+from app.services.paper_execution import BidObservation
+from app.services.paper_store import paper_cycle
 from app.services.risk_market import PairEvidence
 from app.services.strategy_analysis import Quote
+from app.services.trading import Environment, set_trading_environment
+from app.services.trading_modes import reset_operation_mode
 from asyncpg import PostgresError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -40,6 +52,9 @@ class MarketWorker:
         self.feed: MarketFeed | None = None
         self.last_connected = False
         self.opportunities = OpportunityPublisher(settings, clock)
+        self.execution_started = False
+        self.reconciled_feed: MarketFeed | None = None
+        self.protective_bids: dict[str, tuple[int, deque[BidObservation]]] = {}
 
     async def run(self, engine: AsyncEngine) -> NoReturn:
         logger = structlog.get_logger(__name__)
@@ -53,6 +68,10 @@ class MarketWorker:
             await asyncio.sleep(5)
 
     async def run_writer(self, storage: MarketWriter) -> None:
+        if not self.execution_started:
+            async with storage.transaction() as db:
+                await reset_operation_mode(db)
+            self.execution_started = True
         self.lineup_day, self.lineup = await storage.latest_universe()
         self.feed = None
         self.last_connected = self.lineup_day is not None
@@ -112,17 +131,31 @@ class MarketWorker:
                 Instrument(pair.symbol, pair.base_asset, "USDT", True)
                 for pair in self.lineup
             ]
+            extras = await self.paper_instruments(storage)
+            listed = {row.symbol for row in catalog}
+            catalog.extend(
+                Instrument(symbol, base, "USDT", True)
+                for symbol, base in extras
+                if symbol not in listed
+            )
             ids = await storage.instruments(catalog)
             checkpoints = await storage.pair_checkpoints()
             candle_checkpoints = await storage.candle_checkpoints()
             if self.lineup_changed.is_set():
                 continue
+            self.protective_bids = {
+                row.symbol: self.protective_bids.get(
+                    row.symbol, (ids[row.symbol], deque(maxlen=512))
+                )
+                for row in catalog
+            }
             live_pairs = {
                 row.symbol: LivePair(
                     ids[row.symbol],
                     row,
                     checkpoints.get(ids[row.symbol]),
                     closed_through=candle_checkpoints.get(ids[row.symbol], {}),
+                    executable_bids=self.protective_bids[row.symbol][1],
                 )
                 for row in catalog
             }
@@ -162,6 +195,12 @@ class MarketWorker:
                     task.cancel()
             await asyncio.gather(streaming, changed, return_exceptions=True)
 
+    async def paper_instruments(self, storage: MarketWriter) -> list[tuple[str, str]]:
+        async with storage.transaction() as db:
+            # Keep public quotes for dormant Paper residuals across mode changes.
+            await set_trading_environment(db, Environment.PAPER)
+            return await exposed_instruments(db)
+
     async def persist_status(self, storage: MarketWriter) -> NoReturn:
         while True:
             await self.persist_snapshot(storage)
@@ -170,10 +209,20 @@ class MarketWorker:
     async def persist_snapshot(self, storage: MarketWriter) -> None:
         now = self.clock()
         feed = self.feed
+
+        def feed_current() -> bool:
+            return feed is not None and self.feed is feed and feed.connected
+
         lineup_day = self.lineup_day
         connection = "reconnecting" if self.last_connected else "starting"
         pairs, observations, sampled = [], [], []
         trades, quotes, risk_pairs = {}, {}, {}
+        bid_history = {
+            identifier: tuple(events)
+            for identifier, events in self.protective_bids.values()
+            if events
+        }
+        listed = {pair.symbol for pair in self.lineup}
         minute = now.replace(second=0, microsecond=0)
         if feed is not None and feed.connected:
             connection = "connected"
@@ -197,24 +246,33 @@ class MarketWorker:
                             }
                         )
                     rules = rules.model_copy(update={"reference": reference})
+                execution_book = (
+                    execution_snapshot(pair.book, pair.book_at, self.settings, book)
+                    if pair.book is not None and pair.book_at is not None
+                    else None
+                )
                 risk_pair = PairEvidence(
                     book_at=pair.book_at,
                     bid=book.bid if book else None,
                     ask=book.ask if book else None,
                     rules=rules,
                     below_depth_floor=book.below_depth_floor if book else None,
+                    execution_book=execution_book,
                 )
                 risk_pairs[pair.instrument_id] = risk_pair
-                pairs.append(
-                    {
-                        "instrument_id": pair.instrument_id,
-                        "utc_date": lineup_day,
-                        "observed_at": observed,
-                        "last_trade_id": pair.checkpoint,
-                        "reason": reason,
-                        "risk_evidence": risk_pair.model_dump(mode="json"),
-                    }
-                )
+                if pair.executable_bids:
+                    bid_history[pair.instrument_id] = tuple(pair.executable_bids)
+                if not listed or pair.instrument.symbol in listed:
+                    pairs.append(
+                        {
+                            "instrument_id": pair.instrument_id,
+                            "utc_date": lineup_day,
+                            "observed_at": observed,
+                            "last_trade_id": pair.checkpoint,
+                            "reason": reason,
+                            "risk_evidence": risk_pair.model_dump(mode="json"),
+                        }
+                    )
                 if pair.dirty_trades:
                     trades[pair.instrument_id] = pair.dirty_trades.copy()
                 observation = pair.observation(minute, self.settings)
@@ -255,6 +313,7 @@ class MarketWorker:
                 quotes=quotes,
                 risk_pairs=risk_pairs,
             ),
+            still_connected=feed_current,
         )
         if accepted is False:
             return
@@ -265,3 +324,41 @@ class MarketWorker:
                         pair.dirty_trades.pop(bucket)
         for pair in sampled:
             pair.last_observation = minute
+        detached = connection == "connected" and not feed_current()
+        if detached:
+            await storage.disconnect_status()
+        await self.execute_paper(
+            storage, risk_pairs, bid_history, now, feed, feed_current
+        )
+        if connection == "connected" and not detached and not feed_current():
+            await storage.disconnect_status()
+
+    async def execute_paper(
+        self,
+        storage: MarketWriter,
+        risk_pairs: dict[int, PairEvidence],
+        bid_history: dict[int, tuple[BidObservation, ...]],
+        captured_at: datetime,
+        feed: MarketFeed | None,
+        feed_current: Callable[[], bool],
+    ) -> None:
+        try:
+            connected = feed if feed_current() else None
+            async with storage.transaction() as db:
+                reconciled = await paper_cycle(
+                    db,
+                    self.clock,
+                    self.settings,
+                    risk_pairs,
+                    self.opportunities.windows,
+                    bid_history,
+                    captured_at=captured_at,
+                    recover=connected is not None
+                    and connected is not self.reconciled_feed,
+                    feed_current=feed_current,
+                )
+            self.reconciled_feed = connected if reconciled else None
+        except (SQLAlchemyError, PostgresError, OSError, ValueError) as error:
+            structlog.get_logger(__name__).warning(
+                "paper_execution_retry", error_type=type(error).__name__
+            )

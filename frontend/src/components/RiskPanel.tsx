@@ -22,7 +22,9 @@ const fields = [
 
 const numberFields = fields.map(field => field.key)
 type NumberField = (typeof numberFields)[number]
-type Draft = Record<NumberField, string> & { fxRate: string; fxSource: string; fxAt: string }
+type Draft = Record<NumberField, string> & {
+  fxRate: string; fxSource: string; fxAt: string; paperExtensions: boolean
+}
 
 function localDateTime(iso: string) {
   const date = new Date(iso)
@@ -35,6 +37,7 @@ function draftFrom(policy: RiskPolicy) {
   return {
     ...values, fxRate: policy.fx?.php_per_usdt ?? '', fxSource: policy.fx?.source ?? '',
     fxAt: policy.fx ? localDateTime(policy.fx.observed_at) : '',
+    paperExtensions: policy.paper_extensions ?? true,
   }
 }
 
@@ -70,6 +73,7 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
   const [message, setMessage] = useState<string | null>(null)
   const [edit, setEdit] = useState<{ draft: Draft; revision: number } | null>(null)
   const [conflictRevision, setConflictRevision] = useState<number | null>(null)
+  const [fundingEdit, setFundingEdit] = useState<{ value: string; revision: number } | null>(null)
   const current = saved && saved.policy_revision > risk.policy_revision ? saved : risk
   const draft = edit?.draft ?? draftFrom(current.policy)
   const draftRevision = edit?.revision ?? conflictRevision
@@ -79,8 +83,9 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
   const fxCurrent = current.fx_current && current.policy.fx !== null
     && Date.parse(risk.server_time) + elapsedMs < Date.parse(current.policy.fx.observed_at) + 86_400_000
   const entryPaused = !marketCurrent || current.reasons.length > 0
+  const paperFunded = current.environment === 'paper' && current.account?.source === 'paper_ledger'
 
-  function changeField(key: keyof Draft, value: string) {
+  function changeField<K extends keyof Draft>(key: K, value: Draft[K]) {
     setEdit({ draft: { ...draft, [key]: value }, revision: edit?.revision ?? current.policy_revision })
     setMessage(null)
   }
@@ -107,7 +112,11 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
       const result: unknown = await response.json()
       if (!response.ok) {
         if (path === 'settings' && response.status === 409) setConflictRevision(expectedRevision)
-        setError(response.status === 409
+        const adjustmentTooLarge = response.status === 409 && typeof result === 'object'
+          && result !== null && 'detail' in result && typeof result.detail === 'object'
+          && result.detail !== null && 'code' in result.detail
+          && result.detail.code === 'paper_funding_exceeds_free_cash'
+        setError(adjustmentTooLarge ? 'The reduction exceeds the unreserved Paper balance.' : response.status === 409
           ? 'The risk state changed or the requested action is unavailable. Review the current settings and try again.'
           : 'Review the risk values and FX observation time.')
         return
@@ -118,6 +127,7 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
       setSaved(result)
       setEdit(null)
       setConflictRevision(null)
+      if (path === 'confirm-paper-funding' || path === 'confirm-budget') setFundingEdit(null)
       setMessage(success)
     } catch {
       setError('Risk settings are unavailable.')
@@ -138,7 +148,10 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
     const fx = fxEntered ? {
       php_per_usdt: draft.fxRate, source: draft.fxSource.trim(), observed_at: new Date(draft.fxAt).toISOString(),
     } : null
-    void mutate('settings', 'PUT', { policy: { ...policy, fx } }, 'Risk settings saved.', edit?.revision)
+    if (paperFunded) policy.opening_usdt = current.policy.opening_usdt
+    void mutate('settings', 'PUT', {
+      policy: { ...policy, fx, paper_extensions: draft.paperExtensions },
+    }, 'Risk settings saved.', edit?.revision)
   }
 
   if (!settings) return <Card>
@@ -197,7 +210,9 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
             {field.label}{'fraction' in field ? ' (fraction, e.g. 0.01 for 1%)' : ''}
             <Input type="number" inputMode="decimal" min="0" step="any"
               required={['starting_php', 'reinvestment', 'reserve', 'risk_per_trade', 'fee_bps', 'slippage_bps'].includes(field.key)}
-              value={draft[field.key]} onChange={event => changeField(field.key, event.target.value)} />
+              readOnly={field.key === 'opening_usdt' && paperFunded}
+              value={field.key === 'opening_usdt' && paperFunded ? current.policy.opening_usdt ?? '' : draft[field.key]}
+              onChange={event => changeField(field.key, event.target.value)} />
           </label>)}
         </fieldset>
         <fieldset disabled={pending} className="grid gap-3 sm:grid-cols-3">
@@ -206,8 +221,29 @@ function RiskContent({ risk, settings, elapsedMs, onSessionExpired }: {
           <label className="grid gap-1 text-sm">FX source<Input maxLength={120} value={draft.fxSource} onChange={event => changeField('fxSource', event.target.value)} /></label>
           <label className="grid gap-1 text-sm">FX observation time (local)<Input type="datetime-local" step="1" value={draft.fxAt} onChange={event => changeField('fxAt', event.target.value)} /></label>
         </fieldset>
+        {current.environment === 'paper' ? <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={draft.paperExtensions} disabled={pending}
+            onChange={event => changeField('paperExtensions', event.target.checked)} />
+          Enable qualified take-profit extensions
+        </label> : null}
         <Button type="submit" className="justify-self-start" disabled={pending || staleDraft || conflictRevision !== null}>{pending ? 'Saving…' : 'Save risk settings'}</Button>
       </form>
+      {paperFunded ? <form className="flex flex-wrap items-end gap-3 border-t pt-4" onSubmit={event => {
+        event.preventDefault()
+        if (fundingEdit?.value && fundingEdit.revision === current.policy_revision) {
+          void mutate('confirm-paper-funding', 'POST', { confirmed_usdt: fundingEdit.value },
+            'Paper funding adjustment recorded.', fundingEdit.revision)
+        }
+      }}>
+        <label className="grid gap-1 text-sm">New funded capital (USDT)
+          <Input type="number" inputMode="decimal" min="0.000000000000000001" step="any"
+            required value={fundingEdit?.value ?? ''} disabled={pending}
+            onChange={event => setFundingEdit({ value: event.target.value, revision: current.policy_revision })} />
+        </label>
+        <Button type="submit" variant="outline" disabled={pending || !fundingEdit?.value
+          || fundingEdit.revision !== current.policy_revision}>Confirm Paper funding adjustment</Button>
+        {fundingEdit && fundingEdit.revision !== current.policy_revision ? <p role="status" className="text-sm">Paper funding changed. Review the current amount and reenter your adjustment.</p> : null}
+      </form> : null}
       {staleDraft || conflictRevision !== null ? <div className="grid gap-2 justify-items-start">
         <p className="text-sm" role="status">{staleDraft
           ? 'Risk settings changed. Load the current values, then reapply your edits.'

@@ -17,6 +17,7 @@ from app.models.schema import (
 )
 from app.services.audit import append_audit
 from app.services.market_store import WORKER_STALE_AFTER
+from app.services.paper_account import reconciled_account
 from app.services.risk_engine import (
     RISK_CONTEXT,
     ZERO,
@@ -39,7 +40,7 @@ from app.services.risk_engine import (
 )
 from app.services.trading import Environment, set_trading_environment
 from app.services.trading_modes import TradingModeState
-from pydantic import AwareDatetime
+from pydantic import AwareDatetime, Field
 from sqlalchemy import exists, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncConnection
@@ -63,6 +64,8 @@ class RiskStatus(RiskModel):
     can_acknowledge: bool
     exposure_assessment_required: bool
     reasons: tuple[Reason, ...]
+    paper_integrity: bool = True
+    paper_exposure: dict[str, Decimal] = Field(default_factory=dict)
 
 
 class RiskRejected(Exception):
@@ -140,9 +143,12 @@ async def configured_account(
     policy: Policy,
     revision: int,
     now: datetime,
-) -> Account | None:
+) -> tuple[Account | None, dict[str, Decimal], bool]:
     if mode.environment != Environment.PAPER or policy.opening_usdt is None:
-        return None
+        return None, {}, True
+    paper, exposure, integrity = await reconciled_account(db, policy, now)
+    if paper is not None:
+        return paper, exposure, integrity
     activity = (
         await db.execute(
             select(
@@ -153,9 +159,9 @@ async def configured_account(
         )
     ).one()
     if any(activity):
-        return None
+        return None, {}, False
     day, week = loss_windows(now)
-    return Account(
+    account = Account(
         environment=mode.environment,
         source="paper_opening_balance",
         revision=f"paper:{revision}:{day}",
@@ -183,6 +189,7 @@ async def configured_account(
         open_exchange_orders=0,
         symbol_exposure=ZERO,
     )
+    return account, {}, True
 
 
 def may_acknowledge(
@@ -221,7 +228,9 @@ async def risk_status(
         )
     ).scalar_one()
     policy = Policy.model_validate(settings.policy)
-    account = await configured_account(db, mode, policy, settings.revision, now)
+    account, paper_exposure, paper_integrity = await configured_account(
+        db, mode, policy, settings.revision, now
+    )
     fx_current = policy.fx is not None and policy.fx.current(now)
     conversion = (
         policy.fx.convert(policy.starting_php, now)
@@ -280,6 +289,8 @@ async def risk_status(
         ),
         exposure_assessment_required=bool(has_exposure and reasons),
         reasons=reasons,
+        paper_exposure=paper_exposure,
+        paper_integrity=paper_integrity,
     )
 
 

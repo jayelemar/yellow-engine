@@ -132,7 +132,7 @@ function TradingSettings({ title, description, afterSettings }: { title: string;
 
             {currentConfirmation ? <div className="rounded-lg border border-amber-500/50 bg-amber-50 p-4 text-amber-950 dark:bg-amber-950/20 dark:text-amber-100" aria-labelledby="mode-confirm-heading">
               <h2 id="mode-confirm-heading" className="font-semibold">Confirm {currentConfirmation.reason === 'environment' ? `switch to ${currentConfirmation.environment === 'live' ? 'Live' : 'Paper'} Manual` : 'Paper Automated'}</h2>
-              <p className="mt-1 text-sm">{currentConfirmation.reason === 'environment' ? `The environment will change to ${currentConfirmation.environment === 'live' ? 'Live' : 'Paper'} Manual.` : 'Paper entries will run automatically once Paper execution is available.'}</p>
+              <p className="mt-1 text-sm">{currentConfirmation.reason === 'environment' ? `The environment will change to ${currentConfirmation.environment === 'live' ? 'Live' : 'Paper'} Manual.` : 'The worker will simulate buys automatically when current risk checks pass.'}</p>
               <label className="mt-4 flex items-start gap-2 text-sm">
                 <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} className="mt-0.5 size-4 accent-amber-700 focus-visible:outline-2 focus-visible:outline-offset-2" />
                 <span>I understand and confirm this change.</span>

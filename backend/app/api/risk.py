@@ -11,6 +11,7 @@ from app.api.auth import (
 )
 from app.db.database import engine
 from app.services.auth import SessionAccess
+from app.services.paper_account import fund_wallet, load_wallet
 from app.services.risk_engine import Policy, PositiveAmount, RiskModel
 from app.services.risk_store import (
     RiskRejected,
@@ -21,6 +22,7 @@ from app.services.risk_store import (
     record_risk_event,
     risk_status,
 )
+from app.services.trading import Environment
 from app.services.trading_modes import read_mode_state
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import AwareDatetime, Field
@@ -47,6 +49,10 @@ class ConfirmBudget(Revision):
     confirmed_usdt: PositiveAmount
 
 
+class ConfirmPaperFunding(ConfirmBudget):
+    pass
+
+
 ERRORS = {
     "risk_state_changed": (
         409,
@@ -57,6 +63,22 @@ ERRORS = {
     "risk_protection_active": (
         409,
         "Fresh evidence must show drawdown below the limit.",
+    ),
+    "paper_funding_confirmation_required": (
+        409,
+        "Confirm the Paper funding adjustment separately.",
+    ),
+    "paper_funding_exceeds_free_cash": (
+        409,
+        "The Paper adjustment exceeds unreserved USDT.",
+    ),
+    "paper_account_unreconciled": (
+        409,
+        "The Paper account needs reconciliation before funding.",
+    ),
+    "paper_environment_required": (
+        409,
+        "Select the Paper environment to adjust simulated funding.",
     ),
 }
 
@@ -87,7 +109,7 @@ async def mutate(
     correlation = request.state.correlation_id
     try:
         async with engine.begin() as db:
-            mode = await read_mode_state(db)
+            mode = await read_mode_state(db, for_write=True)
             active = await auth.lock_active_session(db, token)
             if active is None or active.owner_id != actor:
                 raise HTTPException(401, "Sign-in required")
@@ -105,6 +127,12 @@ async def mutate(
                         and change.policy.fx.observed_at > now
                     ):
                         raise RiskRejected("risk_fx_future")
+                    if (
+                        mode.environment == Environment.PAPER
+                        and change.policy.opening_usdt != current.policy.opening_usdt
+                        and await load_wallet(db) is not None
+                    ):
+                        raise RiskRejected("paper_funding_confirmation_required")
                     funding_fx = (
                         current.funding_fx
                         if change.policy.opening_usdt == current.policy.opening_usdt
@@ -114,16 +142,40 @@ async def mutate(
                         db, mode, current, change.policy, funding_fx, actor, correlation
                     )
                 elif isinstance(change, ConfirmBudget):
-                    if (
-                        current.policy.fx is None
+                    direct = isinstance(change, ConfirmPaperFunding)
+                    funding_fx = None if direct else current.policy.fx
+                    if direct:
+                        if mode.environment != Environment.PAPER:
+                            raise RiskRejected("paper_environment_required")
+                    elif (
+                        funding_fx is None
                         or current.conversion_preview != change.confirmed_usdt
                     ):
                         raise RiskRejected("risk_fx_not_confirmed")
                     policy = current.policy.model_copy(
                         update={"opening_usdt": change.confirmed_usdt}
                     )
+                    if (
+                        mode.environment == Environment.PAPER
+                        and await load_wallet(db) is not None
+                    ):
+                        try:
+                            await fund_wallet(
+                                db,
+                                mode,
+                                now,
+                                change.confirmed_usdt,
+                                funding_fx,
+                                f"funding:{current.policy_revision + 1}",
+                                actor,
+                                correlation,
+                            )
+                        except ValueError as error:
+                            if str(error) not in ERRORS:
+                                raise
+                            raise RiskRejected(str(error)) from None
                     await change_policy(
-                        db, mode, current, policy, current.policy.fx, actor, correlation
+                        db, mode, current, policy, funding_fx, actor, correlation
                     )
                 else:
                     await acknowledge_protection(db, mode, current, actor, correlation)
@@ -179,5 +231,18 @@ async def acknowledge_protection_route(
 ) -> RiskStatus:
     change = await read_owner_json(
         request, Revision, invalid_detail="Invalid protection acknowledgment."
+    )
+    return await mutate(request, access, change)
+
+
+@router.post("/confirm-paper-funding", dependencies=[Depends(require_browser_origin)])
+async def confirm_paper_funding(
+    request: Request,
+    access: Annotated[SessionAccess, Depends(require_owner)],
+) -> RiskStatus:
+    change = await read_owner_json(
+        request,
+        ConfirmPaperFunding,
+        invalid_detail="Invalid Paper funding confirmation.",
     )
     return await mutate(request, access, change)

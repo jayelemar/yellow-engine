@@ -18,6 +18,7 @@ REFERENCE_MAX_AGE = timedelta(seconds=30)
 class EntryIntent(StrEnum):
     PRICED_BUY = "priced_buy"
     MARKET_BUY = "market_buy"
+    MARKET_SELL = "market_sell"
 
 
 class FilterInput(BaseModel):
@@ -317,7 +318,7 @@ def filter_size(
     exchange_orders: int | None,
     symbol_exposure: Decimal | None,
 ) -> tuple[Decimal | None, FilterFailure | None]:
-    market = intent == EntryIntent.MARKET_BUY
+    market = intent in (EntryIntent.MARKET_BUY, EntryIntent.MARKET_SELL)
     if not rules.trading or ("MARKET" if market else "LIMIT") not in rules.order_types:
         return None, FilterFailure("exchange_intent_unavailable")
     if not market and (failure := rules.price_failure(price)) is not None:
@@ -332,7 +333,7 @@ def filter_size(
                 D(count) if count is not None else None,
                 D(limit),
             )
-    if rules.max_position is not None:
+    if rules.max_position is not None and intent != EntryIntent.MARKET_SELL:
         if symbol_exposure is None:
             return None, FilterFailure(
                 "exchange_position_evidence_unavailable", limit=rules.max_position
