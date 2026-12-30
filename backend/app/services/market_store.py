@@ -18,7 +18,7 @@ from app.models.schema import (
 )
 from app.services.market_rules import Candle, Instrument
 from pydantic import BaseModel
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -213,6 +213,7 @@ class MarketWriter:
                 row.close,
                 row.volume,
                 row.quote_volume,
+                row.taker_buy_quote,
             )
             for row in rows
         ]
@@ -245,12 +246,26 @@ class MarketWriter:
                 "close": candle.close,
                 "volume": candle.volume,
                 "quote_volume": candle.quote_volume,
+                "taker_buy_quote": candle.taker_buy_quote,
             }
             for candle in candles
         ]
         if rows:
             async with self.transaction() as db:
-                await db.execute(insert(market_candles).on_conflict_do_nothing(), rows)
+                statement = insert(market_candles)
+                await db.execute(
+                    statement.on_conflict_do_update(
+                        index_elements=list(market_candles.primary_key.columns),
+                        set_={"taker_buy_quote": statement.excluded.taker_buy_quote},
+                        where=and_(
+                            market_candles.c.taker_buy_quote.is_(None),
+                            statement.excluded.taker_buy_quote.is_not(None),
+                            market_candles.c.quote_volume
+                            == statement.excluded.quote_volume,
+                        ),
+                    ),
+                    rows,
+                )
 
     async def pair_checkpoints(self) -> dict[int, int]:
         async with self.transaction() as db:
@@ -309,17 +324,34 @@ class MarketWriter:
         trades: dict[int, dict[datetime, Trade]] | None = None,
         *,
         evaluate: Callable[[AsyncConnection], Awaitable[None]] | None = None,
-    ) -> None:
+    ) -> bool:
         async with self.transaction(repeatable_read=evaluate is not None) as db:
             status = insert(market_worker_status).values(
-                id=1, connection=connection, updated_at=now
+                id=1,
+                connection=connection,
+                updated_at=now,
+                snapshot_id=1,
             )
-            await db.execute(
+            accepted = await db.scalar(
                 status.on_conflict_do_update(
                     index_elements=[market_worker_status.c.id],
-                    set_={"connection": status.excluded.connection, "updated_at": now},
-                )
+                    set_={
+                        "connection": status.excluded.connection,
+                        "updated_at": now,
+                        "snapshot_id": func.coalesce(
+                            market_worker_status.c.snapshot_id, 0
+                        )
+                        + 1,
+                    },
+                    where=(
+                        market_worker_status.c.updated_at <= status.excluded.updated_at
+                        if evaluate is not None
+                        else None
+                    ),
+                ).returning(market_worker_status.c.id)
             )
+            if accepted is None:
+                return False
             if pairs:
                 pair_status = insert(market_pair_status)
                 await db.execute(
@@ -333,6 +365,7 @@ class MarketWriter:
                             ),
                             "last_trade_id": pair_status.excluded.last_trade_id,
                             "reason": pair_status.excluded.reason,
+                            "risk_evidence": pair_status.excluded.risk_evidence,
                         },
                     ),
                     pairs,
@@ -358,10 +391,11 @@ class MarketWriter:
                         if error.connection_invalidated:
                             raise
                         if getattr(error.orig, "sqlstate", None) == "40001":
-                            return
+                            return True
                     structlog.get_logger(__name__).warning(
                         "scanner_publication_failed", error_type=type(error).__name__
                     )
+        return True
 
 
 async def upsert_trades(

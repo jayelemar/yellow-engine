@@ -110,6 +110,7 @@ market_candles = Table(
     Column("close", AMOUNT, nullable=False),
     Column("volume", AMOUNT, nullable=False),
     Column("quote_volume", AMOUNT, nullable=False),
+    Column("taker_buy_quote", AMOUNT),
     CheckConstraint(
         "interval IN ('1m', '5m', '15m', '1h', '4h', '1d')", name="interval"
     ),
@@ -163,6 +164,7 @@ market_worker_status = Table(
     metadata,
     singleton(),
     timestamp("updated_at"),
+    Column("snapshot_id", BigInteger),
     Column("connection", String(12), nullable=False),
     CheckConstraint("id = 1", name="singleton"),
     CheckConstraint(
@@ -184,6 +186,38 @@ market_pair_status = Table(
     Column("observed_at", TIMESTAMP),
     Column("last_trade_id", BigInteger),
     Column("reason", String(160)),
+    Column("risk_evidence", JSONB),
+)
+
+market_risk_status = Table(
+    "market_risk_status",
+    metadata,
+    singleton(),
+    Column("published_at", TIMESTAMP, nullable=False),
+    Column("observed_at", TIMESTAMP, nullable=False),
+    Column("snapshot_id", BigInteger, nullable=False),
+    Column("assessment", JSONB, nullable=False),
+    CheckConstraint("id = 1", name="singleton"),
+)
+
+risk_settings = Table(
+    "risk_settings",
+    metadata,
+    Column("environment", String(5), primary_key=True),
+    Column("revision", BigInteger, nullable=False, server_default="0"),
+    Column("policy", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    Column("funding_fx", JSONB),
+    CheckConstraint("environment IN ('paper', 'live')", name="environment"),
+)
+
+risk_control = Table(
+    "risk_control",
+    metadata,
+    Column("environment", String(5), primary_key=True),
+    Column("protection", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    Column("last_reasons", JSONB, nullable=False, server_default=text("'[]'::jsonb")),
+    Column("last_decisions", JSONB, nullable=False, server_default=EMPTY_OBJECT),
+    CheckConstraint("environment IN ('paper', 'live')", name="environment"),
 )
 
 strategy_definitions = Table(

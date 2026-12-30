@@ -32,6 +32,7 @@ STREAM_EVENTS = {
     "ticker": "24hrTicker",
     "aggTrade": "aggTrade",
     "depth": "depthUpdate",
+    "referencePrice": "referencePrice",
     "kline_1m": "kline",
     "kline_5m": "kline",
     "kline_15m": "kline",
@@ -169,6 +170,12 @@ class BinanceMarketClient:
             or not isinstance(data.get("asks"), list)
         ):
             raise MarketDataError("Invalid Binance depth response")
+        return data
+
+    async def average_price(self, symbol: str) -> JsonObject:
+        data = await self._get("avgPrice", 2, symbol=_symbol(symbol))
+        if not isinstance(data, dict):
+            raise MarketDataError("Invalid Binance average price response")
         return data
 
     async def aggregate_trades(

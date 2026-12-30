@@ -40,6 +40,7 @@ class Candle:
     close: Decimal
     volume: Decimal
     quote_volume: Decimal
+    taker_buy_quote: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,8 +125,12 @@ def parse_candles(raw: object, *, interval: str | None = None) -> list[Candle]:
             _decimal(row[4], positive=True),
             _decimal(row[5]),
             _decimal(row[7]),
+            _decimal(row[10]) if len(row) > 10 and row[10] is not None else None,
         )
-        if not (
+        if (
+            candle.taker_buy_quote is not None
+            and candle.taker_buy_quote > candle.quote_volume
+        ) or not (
             candle.low <= candle.open <= candle.high
             and candle.low <= candle.close <= candle.high
         ):
@@ -222,6 +227,9 @@ class BookMeasures:
     bid_depth: Decimal | None = None
     ask_depth: Decimal | None = None
     reason: str | None = None
+    bid: Decimal | None = None
+    ask: Decimal | None = None
+    below_depth_floor: bool | None = None
 
 
 def _levels(raw: object) -> dict[Decimal, Decimal]:
@@ -335,6 +343,15 @@ class Book:
             return BookMeasures(reason="book_gap")
         bid = max(self._bids, default=None)
         ask = min(self._asks, default=None)
+        empty_bid = bid is None and self._bid_floor is None
+        empty_ask = ask is None and self._ask_ceiling is None
+        if empty_bid or empty_ask:
+            return BookMeasures(
+                bid_depth=ZERO if empty_bid else None,
+                ask_depth=ZERO if empty_ask else None,
+                reason="book_missing",
+                below_depth_floor=True,
+            )
         if (self._bid_floor is not None and (bid is None or bid < self._bid_floor)) or (
             self._ask_ceiling is not None and (ask is None or ask > self._ask_ceiling)
         ):
@@ -374,14 +391,24 @@ class Book:
                 self._ask_ceiling is None or self._ask_ceiling >= maximum_price
             )
 
+            low_depth = (bid_window_complete and bid_depth < settings.min_depth) or (
+                ask_window_complete and ask_depth < settings.min_depth
+            )
+            depth_known = low_depth or min(bid_depth, ask_depth) >= settings.min_depth
             reason = None
             if scaled_spread > midpoint * settings.max_spread_bps:
                 reason = "spread_too_wide"
-            elif (bid_window_complete and bid_depth < settings.min_depth) or (
-                ask_window_complete and ask_depth < settings.min_depth
-            ):
+            elif low_depth:
                 reason = "depth_too_low"
             elif bid_depth < settings.min_depth or ask_depth < settings.min_depth:
                 reason = "book_depth_incomplete"
 
-        return BookMeasures(spread, bid_depth, ask_depth, reason)
+        return BookMeasures(
+            spread,
+            bid_depth,
+            ask_depth,
+            reason,
+            bid,
+            ask,
+            low_depth if depth_known else None,
+        )

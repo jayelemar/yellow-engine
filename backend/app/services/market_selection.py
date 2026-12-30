@@ -53,6 +53,8 @@ async def closed_history(
     start_ms: int,
     cutoff_ms: int,
     step_ms: int,
+    *,
+    require_taker_buy_quote: bool = False,
 ) -> list[Candle]:
     cached = await storage.candle_history(instrument_id, interval, start_ms, cutoff_ms)
     by_open = {candle.open_ms: candle for candle in cached}
@@ -60,6 +62,7 @@ async def closed_history(
         opened_at
         for opened_at in range(start_ms, cutoff_ms, step_ms)
         if opened_at not in by_open
+        or (require_taker_buy_quote and by_open[opened_at].taker_buy_quote is None)
     ]
     if missing:
         rows = await retry_rate_limited(
@@ -79,7 +82,13 @@ async def closed_history(
         ]
         await storage.save_candles(instrument_id, interval, fetched)
         for candle in fetched:
-            by_open.setdefault(candle.open_ms, candle)
+            previous = by_open.get(candle.open_ms)
+            if previous is None or (
+                require_taker_buy_quote
+                and previous.taker_buy_quote is None
+                and previous.quote_volume == candle.quote_volume
+            ):
+                by_open[candle.open_ms] = candle
     return [by_open[opened_at] for opened_at in sorted(by_open)]
 
 

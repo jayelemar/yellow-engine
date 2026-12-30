@@ -4,7 +4,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from uuid import uuid4
 
 from app.core.market_constants import MarketSettings
@@ -28,7 +28,26 @@ from app.services.market_store import (
     epoch_ms,
     utc_from_ms,
 )
+from app.services.risk_engine import (
+    RISK_CONTEXT,
+    Proposal,
+    assess_protection,
+    entry_reasons,
+    evaluate_entry,
+)
+from app.services.risk_engine import Decision as RiskDecision
+from app.services.risk_engine import Reason as RiskReason
+from app.services.risk_market import MarketSample, PairEvidence, market_assessment
+from app.services.risk_store import (
+    RiskStatus,
+    publish_risk_transitions,
+    published_proposal_decisions,
+    record_public_risk,
+    risk_status,
+)
 from app.services.strategy_analysis import (
+    MAX_ATR_SHARE,
+    MIN_REWARD_RISK,
     SCENARIO,
     STRATEGY_VERSION,
     Decision,
@@ -43,6 +62,7 @@ from app.services.strategy_analysis import (
     evaluate,
     market_regime,
     rank_key,
+    window_return,
 )
 from app.services.strategy_indicators import (
     INTERVALS,
@@ -87,6 +107,13 @@ class OpportunitySummary(BaseModel):
     has_plan: bool
     rank: int | None = None
     score: Decimal | None = None
+    risk_approved: bool | None = None
+    risk_reasons: tuple[str, ...] = ()
+    risk_expires_at: datetime | None = None
+    risk_evaluated_at: datetime | None = None
+    risk_policy_revision: int | None = None
+    risk_proposal_revision: str | None = None
+    risk_publication_id: int | None = None
 
 
 class OpportunitySnapshot(BaseModel):
@@ -96,6 +123,8 @@ class OpportunitySnapshot(BaseModel):
     market_snapshot_at: datetime | None
     published_at: datetime | None
     regime: MarketRegime | None
+    risk_policy_revision: int | None = None
+    risk_publication_id: int | None = None
     opportunities: list[OpportunitySummary]
 
 
@@ -108,6 +137,9 @@ class OpportunityDetail(BaseModel):
     regime: MarketRegime | None
     opportunity: OpportunitySummary
     evidence: Evidence
+    risk_policy_revision: int
+    risk_publication_id: int | None
+    risk: RiskDecision | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +214,9 @@ class ClosedWindows:
             for (instrument, interval), window in self.windows.items()
             if instrument in instrument_ids
             and window.close_ms == close_boundary(cutoff, interval)
+            and (
+                interval != "1h" or window.points[-1].candle.taker_buy_quote is not None
+            )
         }
         queries = []
         for interval in INTERVALS:
@@ -216,6 +251,7 @@ class ClosedWindows:
                         row.close,
                         row.volume,
                         row.quote_volume,
+                        row.taker_buy_quote,
                     )
                 )
             for key, candles in rows.items():
@@ -283,6 +319,117 @@ def plan_values(plan: TradePlan) -> dict:
     }
 
 
+def assess_proposal(
+    status: RiskStatus,
+    identifier: str,
+    symbol: str,
+    identity: str,
+    publication_id: int | None,
+    state: State,
+    evidence: Evidence,
+    pair: PairEvidence | None,
+    now: datetime,
+) -> RiskDecision:
+    plan = evidence.decision.plan
+    return evaluate_entry(
+        now,
+        status.environment,
+        status.policy,
+        status.policy_revision,
+        status.account,
+        status.market,
+        status.protection,
+        Proposal(
+            identifier=identifier,
+            symbol=symbol,
+            revision=f"{identity}|{evidence.evaluated_at.isoformat()}|{publication_id}",
+            expires_at=evidence.valid_until,
+            ready=state == State.READY and plan is not None,
+            quote_at=pair.book_at if pair else None,
+            bid=pair.bid if pair else None,
+            ask=pair.ask if pair else None,
+            stop=plan.stop if plan else None,
+            target=plan.target if plan else None,
+            trigger_price=plan.trigger_close if plan else None,
+            max_drift=plan.max_drift if plan else None,
+            min_reward_risk=MIN_REWARD_RISK,
+        ),
+        pair.rules if pair else None,
+    )
+
+
+def risk_samples(
+    inputs: dict[int, MarketInput],
+    pairs: dict[int, PairEvidence],
+    captured_at: datetime,
+    settings: MarketSettings,
+) -> list[MarketSample]:
+    samples = []
+    with localcontext(RISK_CONTEXT):
+        for identifier, market in inputs.items():
+            quote = market.quote
+            pair = pairs.get(identifier)
+            quote_expiry = (
+                quote.expires_at
+                if quote.ticker_at is not None
+                and quote.book_at is not None
+                and quote.expires_at is not None
+                and max(quote.ticker_at, quote.book_at)
+                <= captured_at
+                < quote.expires_at
+                else None
+            )
+            book_at = pair.book_at if pair is not None else None
+            book_expiry = (
+                book_at + PAIR_STALE_AFTER
+                if book_at is not None
+                and book_at <= captured_at < book_at + PAIR_STALE_AFTER
+                and (pair.below_depth_floor is not None or quote.spread_bps is not None)
+                else None
+            )
+            expiries = [
+                expiry for expiry in (quote_expiry, book_expiry) if expiry is not None
+            ]
+            if not expiries:
+                continue
+            windows = market.windows if quote_expiry is not None else {}
+            hour = windows.get("1h")
+            four_hour = windows.get("4h")
+            entry = windows.get("15m")
+            candle = hour.points[-1].candle if hour else None
+            sell_share = None
+            if (
+                candle
+                and candle.quote_volume > 0
+                and candle.taker_buy_quote is not None
+            ):
+                sell_share = 1 - candle.taker_buy_quote / candle.quote_volume
+            low_depth = (
+                pair.below_depth_floor
+                if pair is not None and book_expiry is not None
+                else None
+            )
+            wide_spread = None
+            if quote.spread_bps is not None and book_expiry is not None:
+                wide_spread = quote.spread_bps > settings.max_spread_bps
+            samples.append(
+                MarketSample(
+                    symbol=market.symbol,
+                    expiry=min(expiries),
+                    btc_return=window_return(four_hour) if four_hour else None,
+                    hourly_return=window_return(hour) if hour else None,
+                    hourly_closes=hour.recent_closes if hour else (),
+                    atr_share=entry.points[-1].atr / entry.points[-1].candle.close
+                    if entry
+                    else None,
+                    sell_share=sell_share,
+                    low_depth=low_depth,
+                    wide_spread=wide_spread,
+                )
+            )
+    return samples
+
+
 async def audit_transition(
     db: AsyncConnection,
     mode: TradingModeState,
@@ -332,6 +479,7 @@ class OpportunityPublisher:
         lineup_day: date | None,
         captured_at: datetime,
         quotes: dict[int, Quote],
+        risk_pairs: dict[int, PairEvidence] | None = None,
     ) -> None:
         publication = await latest_publication(db)
         if publication is None or publication.day != lineup_day:
@@ -440,6 +588,82 @@ class OpportunityPublisher:
         if not captured_at <= now < deadline:
             return
         await self.save(db, mode, identity, proposals, now)
+        if risk_pairs is not None:
+            assessment = market_assessment(
+                tuple(pair.symbol for pair in publication.pairs),
+                risk_samples(inputs, risk_pairs, captured_at, self.settings),
+                captured_at,
+                deadline,
+                MAX_ATR_SHARE,
+            )
+            publication_id = await record_public_risk(
+                db, publication.published_at, assessment
+            )
+            status = await risk_status(db, mode, now, assessment, for_write=True)
+            current_rows = (
+                {
+                    (row.instrument_id, row.version_id): row.id
+                    for row in await db.execute(
+                        latest_decisions(mode.environment, list(ids.values()))
+                    )
+                    if row.evaluation_identity == identity and row.id is not None
+                }
+                if proposals
+                else {}
+            )
+
+            def assess_current_proposals(
+                current: RiskStatus,
+            ) -> dict[str, RiskDecision]:
+                return {
+                    f"{inputs[row.instrument_id].symbol}:{row.name}": assess_proposal(
+                        current,
+                        str(current_rows[row.instrument_id, row.version_id]),
+                        inputs[row.instrument_id].symbol,
+                        identity,
+                        publication_id,
+                        evidence.decision.state,
+                        evidence,
+                        risk_pairs.get(row.instrument_id),
+                        now,
+                    )
+                    for row, evidence in proposals
+                    if evidence.decision.state == State.READY
+                    and (row.instrument_id, row.version_id) in current_rows
+                }
+
+            decisions = assess_current_proposals(status)
+            recovered = assess_protection(
+                now,
+                status.policy,
+                status.account,
+                status.protection,
+                mode.environment,
+                clear_elapsed=True,
+            )
+            if (recovered.day, recovered.week) != (
+                status.protection.day,
+                status.protection.week,
+            ):
+                checked = assess_current_proposals(
+                    status.model_copy(update={"protection": recovered})
+                )
+                if any(decision.approved for decision in checked.values()):
+                    status = status.model_copy(
+                        update={
+                            "protection": recovered,
+                            "reasons": entry_reasons(
+                                now,
+                                mode.environment,
+                                status.policy,
+                                status.account,
+                                status.market,
+                                recovered,
+                            ),
+                        }
+                    )
+                    decisions = checked
+            await publish_risk_transitions(db, mode, status, decisions)
         for row in retired:
             if row.state == State.READY and row.evaluation_identity < identity:
                 await retire_signal(db, mode, row, now, "lineup_removed")
@@ -615,6 +839,9 @@ async def read_opportunities(
                         market_snapshot_at=market_snapshot_at,
                         published_at=publication.published_at if publication else None,
                         regime=None,
+                        risk_publication_id=worker.snapshot_id
+                        if worker is not None
+                        else None,
                         opportunities=[],
                     )
                 )
@@ -631,6 +858,7 @@ async def read_opportunities(
                         market_instruments.c.symbol,
                         market_pair_status.c.reason.label("market_reason"),
                         market_pair_status.c.observed_at,
+                        market_pair_status.c.risk_evidence,
                     )
                     .join(
                         market_instruments,
@@ -655,12 +883,14 @@ async def read_opportunities(
                     .limit(2 * MAX_OPPORTUNITIES)
                 )
             ).all()
+            status = await risk_status(db, mode, clock())
+            published_decisions = await published_proposal_decisions(db, mode)
             now = clock()
 
     opportunities: dict[tuple[str, Strategy], tuple[OpportunitySummary, Evidence]] = {}
     regime = None
     regime_at = None
-    selected: tuple[OpportunitySummary, Evidence] | None = None
+    selected: tuple[OpportunitySummary, Evidence, RiskDecision | None] | None = None
     for row in sorted(records, key=lambda row: row.evaluation_identity):
         evidence = Evidence.model_validate(row.details)
         decision = evidence.decision
@@ -696,9 +926,52 @@ async def read_opportunities(
             has_plan=decision.plan is not None,
             score=decision.score if state == State.READY else None,
         )
+        risk = None
+        if record.has_plan:
+            pair = (
+                PairEvidence.model_validate(row.risk_evidence)
+                if row.risk_evidence
+                else None
+            )
+            risk = assess_proposal(
+                status,
+                str(row.id),
+                row.symbol,
+                row.evaluation_identity,
+                worker.snapshot_id if worker is not None else None,
+                state,
+                evidence,
+                pair,
+                now,
+            )
+            if risk.approved:
+                published = published_decisions.get(
+                    f"{row.symbol}:{decision.strategy}", {}
+                )
+                if (
+                    published.get("proposal_revision") != risk.proposal_revision
+                    or published.get("policy_revision") != risk.policy_revision
+                ):
+                    risk = risk.model_copy(
+                        update={
+                            "approved": False,
+                            "expires_at": now,
+                            "reasons": (RiskReason(code="risk_publication_pending"),),
+                            "sizing": None,
+                        }
+                    )
+            record.risk_approved = risk.approved
+            record.risk_reasons = tuple(reason.code for reason in risk.reasons)
+            record.risk_expires_at = risk.expires_at
+            record.risk_evaluated_at = risk.evaluated_at
+            record.risk_policy_revision = risk.policy_revision
+            record.risk_proposal_revision = risk.proposal_revision
+            record.risk_publication_id = (
+                worker.snapshot_id if worker is not None else None
+            )
         opportunities[row.symbol, decision.strategy] = (record, evidence)
         if row.id == opportunity_id:
-            selected = record, evidence
+            selected = record, evidence, risk
 
     ranked = sorted(
         (row for row, _ in opportunities.values() if row.score is not None),
@@ -718,7 +991,7 @@ async def read_opportunities(
     if opportunity_id is not None:
         if selected is None:
             return None
-        summary, evidence = selected
+        summary, evidence, risk = selected
         return OpportunityDetail(
             environment=mode.environment,
             mode_revision=mode.revision,
@@ -728,6 +1001,9 @@ async def read_opportunities(
             regime=regime,
             opportunity=summary,
             evidence=evidence,
+            risk_policy_revision=status.policy_revision,
+            risk_publication_id=worker.snapshot_id if worker is not None else None,
+            risk=risk,
         )
     unranked = sorted(
         (row for row, _ in opportunities.values() if row.rank is None),
@@ -740,5 +1016,7 @@ async def read_opportunities(
         market_snapshot_at=market_snapshot_at,
         published_at=publication.published_at,
         regime=regime,
+        risk_policy_revision=status.policy_revision,
+        risk_publication_id=worker.snapshot_id if worker is not None else None,
         opportunities=ranked + unranked,
     )

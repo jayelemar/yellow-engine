@@ -16,6 +16,7 @@ from app.services.market_store import (
     market_writer,
 )
 from app.services.opportunity_store import OpportunityPublisher
+from app.services.risk_market import PairEvidence
 from app.services.strategy_analysis import Quote
 from asyncpg import PostgresError
 from sqlalchemy.exc import SQLAlchemyError
@@ -172,13 +173,38 @@ class MarketWorker:
         lineup_day = self.lineup_day
         connection = "reconnecting" if self.last_connected else "starting"
         pairs, observations, sampled = [], [], []
-        trades, quotes = {}, {}
+        trades, quotes, risk_pairs = {}, {}, {}
         minute = now.replace(second=0, microsecond=0)
         if feed is not None and feed.connected:
             connection = "connected"
             daily_expiry = datetime.combine(now.date() + timedelta(days=1), time(), UTC)
             for pair in feed.pairs.values():
                 reason, observed = pair.availability(now, self.settings)
+                book = (
+                    pair.book.measure(self.settings) if pair.book is not None else None
+                )
+                rules = pair.risk_rules
+                if rules is not None and pair.risk_reference is not None:
+                    reference = pair.risk_reference
+                    if (
+                        reference.exchange_price is None
+                        and pair.latest_trade is not None
+                    ):
+                        reference = reference.model_copy(
+                            update={
+                                "last_price": pair.latest_trade.price,
+                                "last_at": pair.latest_trade.occurred_at,
+                            }
+                        )
+                    rules = rules.model_copy(update={"reference": reference})
+                risk_pair = PairEvidence(
+                    book_at=pair.book_at,
+                    bid=book.bid if book else None,
+                    ask=book.ask if book else None,
+                    rules=rules,
+                    below_depth_floor=book.below_depth_floor if book else None,
+                )
+                risk_pairs[pair.instrument_id] = risk_pair
                 pairs.append(
                     {
                         "instrument_id": pair.instrument_id,
@@ -186,6 +212,7 @@ class MarketWorker:
                         "observed_at": observed,
                         "last_trade_id": pair.checkpoint,
                         "reason": reason,
+                        "risk_evidence": risk_pair.model_dump(mode="json"),
                     }
                 )
                 if pair.dirty_trades:
@@ -215,7 +242,7 @@ class MarketWorker:
                 ):
                     observations.append(observation)
                     sampled.append(pair)
-        await storage.save_status(
+        accepted = await storage.save_status(
             connection,
             now,
             pairs,
@@ -226,8 +253,11 @@ class MarketWorker:
                 lineup_day=lineup_day,
                 captured_at=now,
                 quotes=quotes,
+                risk_pairs=risk_pairs,
             ),
         )
+        if accepted is False:
+            return
         if feed is not None:
             for pair in feed.pairs.values():
                 for bucket, trade in trades.get(pair.instrument_id, {}).items():

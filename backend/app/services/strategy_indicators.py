@@ -27,6 +27,7 @@ class IndicatorPoint:
 class IndicatorWindow:
     close_ms: int
     points: tuple[IndicatorPoint, ...]
+    recent_closes: tuple[Decimal, ...] = ()
 
 
 def close_boundary(cutoff_ms: int, interval: str) -> int:
@@ -119,4 +120,6 @@ def indicators(
                     else 20 * candles[i].quote_volume / volume,
                 )
             )
-    return IndicatorWindow(end, tuple(points))
+    return IndicatorWindow(
+        end, tuple(points), tuple(closes[-25:]) if interval == "1h" else ()
+    )
